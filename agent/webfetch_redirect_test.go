@@ -146,14 +146,11 @@ func TestWebFetchRedirectCheckWiredOnEveryAgentKind(t *testing.T) {
 				}
 			}
 
-			if pair.startHits.Load() != 1 {
-				t.Fatalf("the fetch did not run: %d hits on the origin", pair.startHits.Load())
+			if pair.startHits.Load() != 0 || pair.finalHits.Load() != 0 {
+				t.Fatalf("hits on origin %d and target %d, want none: no agent kind has WebFetch", pair.startHits.Load(), pair.finalHits.Load())
 			}
-			if pair.finalHits.Load() != 0 {
-				t.Fatal("the redirect was followed to a target no pin covers")
-			}
-			if keys := openRedirectRequests(t, d, f.taskID); len(keys) != 1 || keys[0] != pair.finalKey {
-				t.Fatalf("open requests = %v, want one for %s", keys, pair.finalKey)
+			if keys := openRedirectRequests(t, d, f.taskID); len(keys) != 0 {
+				t.Fatalf("open requests = %v, want none", keys)
 			}
 		})
 	}

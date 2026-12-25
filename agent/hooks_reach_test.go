@@ -68,6 +68,16 @@ func (h *recordingHooks) assertOneScopedCall(t *testing.T, tool, taskID string) 
 	}
 }
 
+// assertNoCall checks that the hooks saw no tool call at all.
+func (h *recordingHooks) assertNoCall(t *testing.T) {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.calls) != 0 {
+		t.Fatalf("hooks saw %d tool calls, want none: %+v", len(h.calls), h.calls)
+	}
+}
+
 // toolCallThenStop scripts a model that calls one tool on its first turn and ends
 // the run on the next.
 func toolCallThenStop(tool, input string) captureUsageProvider {
@@ -128,11 +138,11 @@ func (f hookReachFixture) assertToolDidNotRun(t *testing.T) {
 func TestPlannerToolCallReachesHooks(t *testing.T) {
 	f := newHookReachFixture(t)
 	hooks := &recordingHooks{}
-	planner := NewPlanner(toolCallThenStop("Bash", f.bash), "test-model", f.workDir, nil, 0, 3)
+	planner := NewPlanner(toolCallThenStop("LS", `{}`), "test-model", f.workDir, nil, 0, 3)
 	if _, _, err := planner.Plan(f.ctx, f.expID, nil, f.ts, "probe goal", nil, hooks, nil); err != nil {
 		t.Fatal(err)
 	}
-	hooks.assertOneScopedCall(t, "Bash", f.taskID)
+	hooks.assertOneScopedCall(t, "LS", f.taskID)
 	f.assertToolDidNotRun(t)
 }
 
@@ -143,7 +153,7 @@ func TestMainAgentToolCallReachesHooks(t *testing.T) {
 	if _, err := main.Chat(f.ctx, f.expID, 0, nil, f.ts, "probe goal", "status?", hooks, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	hooks.assertOneScopedCall(t, "Bash", f.taskID)
+	hooks.assertNoCall(t)
 	f.assertToolDidNotRun(t)
 }
 
@@ -156,17 +166,17 @@ func TestWorkerToolCallReachesHooks(t *testing.T) {
 	}
 	raw, _ := json.Marshal(payload)
 	hooks := &recordingHooks{}
-	worker := NewWorker(toolCallThenStop("Bash", f.bash), "test-model", f.workDir, nil, 0, 3)
+	worker := NewWorker(toolCallThenStop("LS", `{}`), "test-model", f.workDir, nil, 0, 3)
 	if _, _, err := worker.Execute(f.ctx, "work#1", f.expID, nil, f.ts, &db.Node{ID: intentID, Payload: raw}, hooks, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	hooks.assertOneScopedCall(t, "Bash", f.taskID)
+	hooks.assertOneScopedCall(t, "LS", f.taskID)
 	f.assertToolDidNotRun(t)
 }
 
 // The chat agent takes a Guard rather than a hook runner, so the Guard's own
-// audit ring is the recorder here. The scripted call is a read-only directory
-// listing of the session's empty work dir: no command runs. No database.
+// audit ring is the recorder here. In the assessment build chat has no tools, so
+// the scripted directory listing never reaches the Guard. No database.
 func TestChatToolCallReachesHooks(t *testing.T) {
 	g := guard.New()
 	chat := NewChatAgent(toolCallThenStop("LS", `{}`), "test-model", t.TempDir(), nil, 0)
@@ -175,7 +185,7 @@ func TestChatToolCallReachesHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	audit := g.Audit()
-	if len(audit) != 1 || audit[0].Tool != "LS" {
-		t.Fatalf("guard audit = %+v, want one LS call", audit)
+	if len(audit) != 0 {
+		t.Fatalf("guard audit = %+v, want no call", audit)
 	}
 }

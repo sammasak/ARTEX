@@ -65,7 +65,7 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 		out     = base
 	)
 	// Copy each hook once under its lock, then call it outside the lock.
-	if augment := ToolAugment(); augment != nil {
+	if augment := assessmentToolAugment(); augment != nil {
 		var extra []actool.CoreTool
 		var cl func()
 		extra, def, cl = augment(ctx, agentKey)
