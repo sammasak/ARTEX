@@ -1,0 +1,12 @@
+[
+  "TestTargetGateThroughHook"
+  "TestBlockRuleWinsOverAllowAndAsk"
+  "TestAssessmentRolesGetOnlyTheirTools"
+  "TestAssessmentSitesOfferTheirRows"
+  "TestAssessmentToolListFailsClosed"
+  "TestAugmentToolsNeverCallsTheAugmentHook"
+  "TestAssessmentFileToolsStayInRunDir"
+  "TestAssessmentGrepStartsNoChild"
+  "TestOneSessionConstructor"
+  "TestAssessmentNoaStaysOff"
+]
