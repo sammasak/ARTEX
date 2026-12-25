@@ -200,7 +200,6 @@ func run() int {
 	defer mgr.Close()
 
 	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv))
-	server.StartHomelabMetrics(ctx, mgr)
 	// ReadTimeout bounds how long the request headers and body may take to arrive.
 	// It does not limit how long a handler runs, so an event stream stays open.
 	// WriteTimeout is left unset: a write deadline would cut that stream.
@@ -219,6 +218,7 @@ func run() int {
 		}
 	}()
 
+	server.StartHomelabMetrics(ctx, mgr)
 	// Wait for a stop signal.
 	<-ctx.Done()
 
