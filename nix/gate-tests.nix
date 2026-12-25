@@ -1,4 +1,11 @@
 [
   "TestTargetGateThroughHook"
   "TestBlockRuleWinsOverAllowAndAsk"
+  "TestExpositionFormat"
+  "TestClosedSetsKeepTextOut"
+  "TestTaskRunCountedOncePerRun"
+  "TestListenerAbsentWhenUnset"
+  "TestListenerServesOnlyGetMetrics"
+  "TestScrapeWithDatabaseDown"
+  "TestDatabaseCountsUseClosedSets"
 ]
