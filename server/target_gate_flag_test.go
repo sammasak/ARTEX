@@ -335,6 +335,7 @@ func (p *toolCallProvider) Complete(ctx context.Context, req llm.CompletionReque
 // flag. The unit test above builds the caller's context by hand; this one shows
 // the conversation's scope reaches the tool.
 func TestSpawnTaskSeesCallerScopeThroughHarness(t *testing.T) {
+	t.Skip("assessment build: spawn_task is on no role's list")
 	g := newGateServer(t)
 	for _, gate := range []bool{true, false} {
 		t.Run(fmt.Sprintf("conversation gate %v", gate), func(t *testing.T) {

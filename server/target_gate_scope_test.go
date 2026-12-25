@@ -310,11 +310,12 @@ func TestEveryAgentKindCarriesTargetScope(t *testing.T) {
 		run        func(*testing.T, *Task) scopeProbe
 		wait       time.Duration
 		targetOnly bool // the session runs on Task.TargetGuard, not Task.Guard
+		noTools    bool
 	}{
-		{"planner round", f.plannerLoopRound, intercept.DefaultTargetWaitBound, true},
-		{"final planner round", f.finalPlannerRound, 0, true},
-		{"main-agent turn", f.mainAgentTurn, intercept.DefaultTargetWaitBound, true},
-		{"worker intent", f.workerIntent, intercept.DefaultTargetWaitBound, false},
+		{"planner round", f.plannerLoopRound, intercept.DefaultTargetWaitBound, true, false},
+		{"final planner round", f.finalPlannerRound, 0, true, false},
+		{"main-agent turn", f.mainAgentTurn, intercept.DefaultTargetWaitBound, true, true},
+		{"worker intent", f.workerIntent, intercept.DefaultTargetWaitBound, false, false},
 	}
 	for _, site := range taskSites {
 		t.Run(site.name, func(t *testing.T) {
@@ -323,7 +324,10 @@ func TestEveryAgentKindCarriesTargetScope(t *testing.T) {
 			task.TargetGuard = recorder
 			got := site.run(t, task)
 			onTarget, onMain := auditedTools(recorder), auditedTools(task.Guard)
-			if site.targetOnly && (len(onTarget) != 1 || onTarget[0] != "LS" || len(onMain) != 0) {
+			if site.noTools && (len(onTarget) != 0 || len(onMain) != 0) {
+				t.Fatalf("tool calls seen by TargetGuard=%v Guard=%v, want none: the main agent has no tools", onTarget, onMain)
+			}
+			if !site.noTools && site.targetOnly && (len(onTarget) != 1 || onTarget[0] != "LS" || len(onMain) != 0) {
 				t.Fatalf("tool calls seen by TargetGuard=%v Guard=%v, want one LS on TargetGuard only", onTarget, onMain)
 			}
 			if !site.targetOnly && (len(onMain) != 1 || onMain[0] != "LS" || len(onTarget) != 0) {

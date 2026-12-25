@@ -160,6 +160,7 @@ func TestRetestActiveStatusLifecycle(t *testing.T) {
 }
 
 func TestRetestHTTPThroughConversationAndTools(t *testing.T) {
+	t.Skip("assessment build: retest tools are on no role's list")
 	s, fid := newRetestServer(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
@@ -264,6 +265,7 @@ func TestRetestStopsFailuresAndNoVerdict(t *testing.T) {
 }
 
 func TestRetestFixedUpdatesFindingThroughConversation(t *testing.T) {
+	t.Skip("assessment build: retest tools are on no role's list")
 	s, fid := newRetestServer(t)
 	var calls atomic.Int32
 	setRetestProvider(s, retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
