@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	pgdb "github.com/Autumn-27/artex/db"
 )
@@ -49,7 +50,8 @@ func value(t *testing.T, fams []family, name string, labels ...label) float64 {
 	return 0
 }
 
-func TestDatabaseCountsUseClosedSets(t *testing.T) {
+func openTestDB(t *testing.T) *pgdb.DB {
+	t.Helper()
 	pgdb.SuffixTestDatabase("homelabmetrics")
 	dsn, _, err := pgdb.DSN()
 	if err != nil {
@@ -59,10 +61,19 @@ func TestDatabaseCountsUseClosedSets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open %s: %v", "ARTEX_PG_DSN", err)
 	}
-	defer d.Close()
-	ctx := context.Background()
+	t.Cleanup(func() { d.Close() })
+	saved := ledgerHoldBack
+	ledgerHoldBack = 0
+	t.Cleanup(func() { ledgerHoldBack = saved })
+	return d
+}
 
-	before, err := readDatabase(ctx, d.DB)
+func TestDatabaseCountsUseClosedSets(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	l := newLedger()
+
+	before, err := readDatabase(ctx, d.DB, l)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +100,7 @@ func TestDatabaseCountsUseClosedSets(t *testing.T) {
 	mustExec(`INSERT INTO llm_usage(status, input_tokens) VALUES ('error', 5)`)
 	mustExec(`INSERT INTO llm_usage(model, status, latency_ms, input_tokens, output_tokens) VALUES ($1, $1, 400000, 1, 1)`, hostile)
 
-	after, err := readDatabase(ctx, d.DB)
+	after, err := readDatabase(ctx, d.DB, l)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,5 +135,99 @@ func TestDatabaseCountsUseClosedSets(t *testing.T) {
 	assertNoHostileBytes(t, out)
 	if !strings.Contains(out, "artex_metrics_database_up 1\n") || !strings.Contains(out, `artex_findings{severity="other",status="other"} `) {
 		t.Fatalf("database-backed series missing:\n%s", out)
+	}
+}
+
+func TestLedgerReadIsIncremental(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	savedChunk, savedPer := ledgerChunk, ledgerChunksPerRead
+	ledgerChunk, ledgerChunksPerRead = 1000, 2
+	t.Cleanup(func() { ledgerChunk, ledgerChunksPerRead = savedChunk, savedPer })
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := d.Exec(q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	read := func(l *ledger) []family {
+		t.Helper()
+		fams, err := readDatabase(ctx, d.DB, l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fams
+	}
+
+	l := newLedger()
+	for i := 0; !l.caughtUp; i++ {
+		if i > 100 {
+			t.Fatal("the ledger never caught up")
+		}
+		read(l)
+	}
+	base := read(l)
+	got := func(fams []family, name string, labels ...label) float64 {
+		return value(t, fams, name, labels...) - value(t, base, name, labels...)
+	}
+
+	mustExec(`INSERT INTO llm_usage(status, latency_ms, input_tokens, output_tokens)
+SELECT CASE WHEN g % 2 = 0 THEN 'ok' ELSE 'error' END, 1500, 2, 1 FROM generate_series(1, 5500) g`)
+
+	wantRows := []float64{2000, 4000, 5500}
+	for i, want := range wantRows {
+		fams := read(l)
+		n := got(fams, "artex_llm_calls_total", label{"outcome", "ok"}) + got(fams, "artex_llm_calls_total", label{"outcome", "error"})
+		if n != want {
+			t.Fatalf("read %d: %v new calls counted, want %v", i+1, n, want)
+		}
+		up := value(t, fams, "artex_metrics_ledger_caught_up")
+		if wantUp := boolValue(i == len(wantRows)-1); up != wantUp {
+			t.Fatalf("read %d: caught_up %v, want %v", i+1, up, wantUp)
+		}
+	}
+	var maxID int64
+	if err := d.QueryRow(`SELECT max(id) FROM llm_usage`).Scan(&maxID); err != nil {
+		t.Fatal(err)
+	}
+	if l.lastID != maxID {
+		t.Fatalf("lastID %d, want the ledger's max id %d", l.lastID, maxID)
+	}
+	fams := read(l)
+	for _, c := range []struct {
+		got, want float64
+		what      string
+	}{
+		{got(fams, "artex_llm_calls_total", label{"outcome", "ok"}), 2750, "ok calls"},
+		{got(fams, "artex_llm_calls_total", label{"outcome", "error"}), 2750, "error calls"},
+		{got(fams, "artex_llm_tokens_total", label{"direction", "input"}), 11000, "input tokens"},
+		{got(fams, "artex_llm_tokens_total", label{"direction", "output"}), 5500, "output tokens"},
+		{got(fams, "artex_llm_call_duration_seconds", label{"le", "2"}), 5500, "calls within 2 s"},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s: %v, want %v", c.what, c.got, c.want)
+		}
+	}
+
+	mustExec(`DELETE FROM llm_usage`)
+	fams = read(l)
+	if n := got(fams, "artex_llm_calls_total", label{"outcome", "ok"}); n != 2750 {
+		t.Fatalf("after the ledger rows were deleted, ok calls %v, want 2750: totals must not go down", n)
+	}
+
+	ledgerHoldBack = time.Hour
+	mustExec(`INSERT INTO llm_usage(status, input_tokens) VALUES ('ok', 1)`)
+	mustExec(`INSERT INTO llm_usage(status, input_tokens, ts) VALUES ('ok', 1, now() - interval '2 hours')`)
+	fams = read(l)
+	if n := got(fams, "artex_llm_calls_total", label{"outcome", "ok"}); n != 2750 {
+		t.Fatalf("a row younger than the hold-back, or one after it, was counted: ok calls %v, want 2750", n)
+	}
+	if value(t, fams, "artex_metrics_ledger_caught_up") != 1 {
+		t.Fatal("caught_up 0 with only young rows left")
+	}
+	ledgerHoldBack = 0
+	fams = read(l)
+	if n := got(fams, "artex_llm_calls_total", label{"outcome", "ok"}); n != 2752 {
+		t.Fatalf("after the hold-back, ok calls %v, want 2752", n)
 	}
 }

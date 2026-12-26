@@ -8,4 +8,7 @@
   "TestListenerServesOnlyGetMetrics"
   "TestScrapeWithDatabaseDown"
   "TestDatabaseCountsUseClosedSets"
+  "TestHooksKeepNoStateWhenOff"
+  "TestOpenRunsBounded"
+  "TestLedgerReadIsIncremental"
 ]

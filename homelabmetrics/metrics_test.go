@@ -3,6 +3,7 @@ package homelabmetrics
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -30,9 +31,10 @@ func scrape(t *testing.T, h http.Handler) string {
 
 func resetProcess(t *testing.T) {
 	t.Helper()
-	saved := process
+	saved, wasOn := process, enabled.Load()
 	process = newProcessState()
-	t.Cleanup(func() { process = saved })
+	enabled.Store(true)
+	t.Cleanup(func() { process = saved; enabled.Store(wasOn) })
 }
 
 func assertNoHostileBytes(t *testing.T, out string) {
@@ -78,12 +80,15 @@ func TestTaskRunCountedOncePerRun(t *testing.T) {
 	TaskRunStarted("7")
 	TaskRunEnded("7", "timeout")
 	TaskRunEnded("8", "failed")
+	if n := len(process.started); n != 0 {
+		t.Fatalf("%d runs still tracked after every run ended", n)
+	}
 	out := scrape(t, handler("0123abc", &dbCache{}))
 	for _, line := range []string{
 		`artex_build_info{rev="0123abc",build="rev"} 1`,
 		`artex_task_runs_total{outcome="done"} 1`,
 		`artex_task_runs_total{outcome="timeout"} 1`,
-		`artex_task_runs_total{outcome="failed"} 1`,
+		`artex_task_runs_total{outcome="failed"} 0`,
 		`artex_task_run_duration_seconds_count 2`,
 	} {
 		if !strings.Contains(out, line+"\n") {
@@ -92,9 +97,71 @@ func TestTaskRunCountedOncePerRun(t *testing.T) {
 	}
 }
 
+func TestHooksKeepNoStateWhenOff(t *testing.T) {
+	resetProcess(t)
+	enabled.Store(false)
+	for i := 0; i < 50000; i++ {
+		id := fmt.Sprint(i)
+		TaskRunStarted(id)
+		if i%5 != 0 {
+			TaskRunEnded(id, "done")
+		}
+		CountFetch("admitted")
+	}
+	if n := len(process.started); n != 0 {
+		t.Fatalf("listener off: %d runs tracked", n)
+	}
+	for _, v := range append(append([]float64(nil), process.runs...), process.fetches...) {
+		if v != 0 {
+			t.Fatalf("listener off: counters %v %v", process.runs, process.fetches)
+		}
+	}
+	for _, c := range process.runTime.counts {
+		if c != 0 {
+			t.Fatal("listener off: a run duration was observed")
+		}
+	}
+}
+
+func TestOpenRunsBounded(t *testing.T) {
+	resetProcess(t)
+	for i := 0; i < 3*maxOpenRuns; i++ {
+		TaskRunStarted(fmt.Sprint("open-", i))
+		if n := len(process.started); n > maxOpenRuns {
+			t.Fatalf("%d runs tracked, cap %d", n, maxOpenRuns)
+		}
+	}
+	if _, kept := process.started["open-0"]; kept {
+		t.Fatal("the oldest open run was kept past the cap")
+	}
+	last := fmt.Sprint("open-", 3*maxOpenRuns-1)
+	if _, kept := process.started[last]; !kept {
+		t.Fatal("the newest open run was dropped")
+	}
+	for i := 0; i < 50000; i++ {
+		id := fmt.Sprint("run-", i)
+		TaskRunStarted(id)
+		TaskRunEnded(id, "done")
+		TaskRunEnded(id, "done")
+	}
+	if n := len(process.started); n > maxOpenRuns {
+		t.Fatalf("%d runs tracked after 50000 finished runs, cap %d", n, maxOpenRuns)
+	}
+	TaskRunEnded(last, "failed")
+	if got := process.runs[process.runIndex["done"]]; got != 50000 {
+		t.Fatalf("done runs = %v, want 50000", got)
+	}
+	if got := process.runs[process.runIndex["failed"]]; got != 1 {
+		t.Fatalf("failed runs = %v, want 1", got)
+	}
+}
+
 func TestListenerAbsentWhenUnset(t *testing.T) {
 	t.Setenv(AddrEnv, "")
 	addr, err := Start(context.Background(), "dev", nil)
+	if enabled.Load() {
+		t.Fatal("hooks enabled with the listener off")
+	}
 	if addr != nil || err != nil {
 		t.Fatalf("Start with %s unset = %v, %v; want nothing started", AddrEnv, addr, err)
 	}
@@ -106,6 +173,8 @@ func TestListenerAbsentWhenUnset(t *testing.T) {
 
 func TestListenerServesOnlyGetMetrics(t *testing.T) {
 	t.Setenv(AddrEnv, "127.0.0.1:0")
+	wasOn := enabled.Load()
+	t.Cleanup(func() { enabled.Store(wasOn) })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addr, err := Start(ctx, "dev", nil)
@@ -173,7 +242,7 @@ func TestScrapeWithDatabaseDown(t *testing.T) {
 		!strings.Contains(out, "artex_metrics_database_up 0\n") {
 		t.Fatalf("process metrics or the database mark missing:\n%s", out)
 	}
-	for _, name := range []string{"artex_tasks", "artex_findings", "artex_llm_calls_total", "artex_llm_tokens_total", "artex_llm_call_duration_seconds"} {
+	for _, name := range []string{"artex_tasks", "artex_findings", "artex_llm_calls_total", "artex_llm_tokens_total", "artex_llm_call_duration_seconds", "artex_metrics_ledger_caught_up"} {
 		if strings.Contains(out, name+"{") || strings.Contains(out, "# TYPE "+name+" ") {
 			t.Fatalf("%s exported while the database is down:\n%s", name, out)
 		}
