@@ -53,7 +53,13 @@ export default function LoginPage() {
     }
     api
       .authStatus()
-      .then(({ initialized }) => {
+      .then(({ initialized, token: edgeToken }) => {
+        // Edge identity sign-in: the server already knows who this is and sends the session.
+        if (edgeToken) {
+          auth.setToken(edgeToken);
+          window.location.replace("/function/tasks");
+          return;
+        }
         if (!initialized) router.replace("/setup");
       })
       .catch(() => setError(t("Unable to connect to the backend service")))
