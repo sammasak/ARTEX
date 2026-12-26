@@ -309,6 +309,9 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 // frontend ships the user to /setup to set a password (login/page.tsx); wrapping a
 // database outage in a 200 pushes the user toward overwriting the existing password.
 func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
+	if s.edgeSignIn(w, r) {
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -325,6 +328,10 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 // and writes it to the server log. Without it, anyone who can reach the port
 // before the operator could claim the instance through POST /api/auth/init.
 func (s *Server) initSetupToken() {
+	if s.edgeID != nil {
+		log.Printf("[auth] edge identity sign-in is on; no setup token is issued")
+		return
+	}
 	if s.m == nil || s.m.pg == nil {
 		return
 	}

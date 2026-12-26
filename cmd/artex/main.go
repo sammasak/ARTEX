@@ -144,6 +144,11 @@ func run() int {
 		log.Printf("[config] ARTEX_TRUSTED_PROXIES: %v", err)
 		return 1
 	}
+	edgeID, err := server.EdgeIdentityFromEnv()
+	if err != nil {
+		log.Printf("[config] %v", err)
+		return 1
+	}
 	trustedAddrs := make([]string, 0, len(trusted))
 	for _, p := range trusted {
 		trustedAddrs = append(trustedAddrs, p.String())
@@ -199,7 +204,7 @@ func run() int {
 	}
 	defer mgr.Close()
 
-	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv))
+	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithEdgeIdentity(edgeID), server.WithExecPrivilege(priv))
 	// ReadTimeout bounds how long the request headers and body may take to arrive.
 	// It does not limit how long a handler runs, so an event stream stays open.
 	// WriteTimeout is left unset: a write deadline would cut that stream.
