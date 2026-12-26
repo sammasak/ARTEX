@@ -218,6 +218,7 @@ func run() int {
 		}
 	}()
 
+	server.StartHomelabMetrics(ctx, mgr)
 	// Wait for a stop signal.
 	<-ctx.Done()
 

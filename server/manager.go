@@ -1567,6 +1567,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status, endReason string) (won bool, 
 		})
 	}
 	m.mu.Unlock()
+	metricsRunEnded(id, status)
 	m.extractLessons(n)
 	return true, nil
 }
@@ -1600,6 +1601,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	}
 	m.mu.Unlock()
 	if pgdb.IsTerminal(status) {
+		metricsRunEnded(id, status)
 		m.extractLessons(n)
 	}
 	return nil

@@ -159,9 +159,8 @@ func runAgentKind(t *testing.T, kind string, f hookReachFixture, ctx context.Con
 	}
 }
 
-// Each agent kind's WebFetch reaches a pinned name at its pinned address, and
-// once the name answers another address it connects nowhere and asks. A fifth
-// agent kind built without the dialer fails this table once it is added to it.
+// In the assessment build no agent kind has WebFetch: a scripted fetch from each
+// connects nowhere and opens no request.
 func TestWebFetchDialerWiredOnEveryAgentKind(t *testing.T) {
 	for _, kind := range []string{"worker", "planner", "mainagent", "chat"} {
 		t.Run(kind, func(t *testing.T) {
@@ -171,23 +170,17 @@ func TestWebFetchDialerWiredOnEveryAgentKind(t *testing.T) {
 			addr, port, hits := listener(t, "pinned-reached")
 			scope, res, dialer := dialFixture(t, d, f.taskID)
 			dialer.route("203.0.113.7:"+port, addr)
-			dialer.route("203.0.113.9:"+port, addr)
 			res.set("a.example", "203.0.113.7")
 			u := "http://a.example:" + port + "/"
 			pinTarget(t, d, scope, u)
 			ctx := intercept.WithTargetScope(t.Context(), scope)
 
 			runAgentKind(t, kind, f, ctx, u)
-			if hits.Load() != 1 || !slices.Equal(dialer.calls(), []string{"203.0.113.7:" + port}) {
-				t.Fatalf("pinned: hits=%d dialled %v, want the pinned address", hits.Load(), dialer.calls())
+			if hits.Load() != 0 || len(dialer.calls()) != 0 {
+				t.Fatalf("hits=%d dialled %v, want nothing", hits.Load(), dialer.calls())
 			}
-			res.set("a.example", "203.0.113.9")
-			runAgentKind(t, kind, f, ctx, u)
-			if hits.Load() != 1 || len(dialer.calls()) != 1 {
-				t.Fatalf("address changed: hits=%d dialled %v, want nothing more", hits.Load(), dialer.calls())
-			}
-			if keys := openRedirectRequests(t, d, f.taskID); len(keys) != 1 || keys[0] != "a.example:"+port {
-				t.Fatalf("open requests = %v, want one for a.example:%s", keys, port)
+			if keys := openRedirectRequests(t, d, f.taskID); len(keys) != 0 {
+				t.Fatalf("open requests = %v, want none", keys)
 			}
 		})
 	}

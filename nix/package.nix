@@ -35,7 +35,7 @@
   checkPhase = ''
     runHook preCheck
     export ARTEX_PG_DSN="postgres://test_user@/artex?host=$PGHOST"
-    go test -tags embedui -count=1 -v ./guard \
+    go test -tags embedui -count=1 -v ./guard ./homelabmetrics ./agent \
       -run '^(${lib.concatStringsSep "|" gateTests})$' | tee gate-tests.log
     for t in ${lib.escapeShellArgs gateTests}; do
       grep -q -- "^--- PASS: $t " gate-tests.log
