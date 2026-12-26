@@ -8,6 +8,8 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -412,22 +414,45 @@ func TestOneSessionConstructor(t *testing.T) {
 		"github.com/Autumn-27/norma/subagent":    true,
 		"github.com/Autumn-27/norma/coordinator": true,
 	}
+	mod, err := os.ReadFile("../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	module := strings.TrimSpace(strings.TrimPrefix(strings.SplitN(string(mod), "\n", 2)[0], "module"))
+	scanned := map[string]bool{}
+	imports := map[string][]string{}
 	var sites []string
 	fset := token.NewFileSet()
-	err := filepath.WalkDir("..", func(p string, d os.DirEntry, err error) error {
+	err = filepath.WalkDir("..", func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && (d.Name() == "vendor" || d.Name() == "node_modules" || d.Name() == "web" || d.Name() == ".git") {
+		rel, _ := filepath.Rel("..", p)
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() && (rel == "vendor" || rel == "node_modules" || rel == "web" || rel == ".git") {
 			return filepath.SkipDir
 		}
 		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
 			return nil
 		}
-		rel, _ := filepath.Rel("..", p)
-		f, err := parser.ParseFile(fset, p, nil, parser.SkipObjectResolution)
+		f, err := parser.ParseFile(fset, p, nil, parser.SkipObjectResolution|parser.ParseComments)
 		if err != nil {
 			return err
+		}
+		dir := path.Dir(rel)
+		scanned[dir] = true
+		for _, imp := range f.Imports {
+			ip, _ := strconv.Unquote(imp.Path.Value)
+			if after, ok := strings.CutPrefix(ip, module+"/"); ok {
+				imports[dir] = append(imports[dir], after)
+			}
+		}
+		for _, cg := range f.Comments {
+			for _, c := range cg.List {
+				if fields := strings.Fields(c.Text); len(fields) == 3 && fields[0] == "//go:linkname" && strings.HasPrefix(fields[2], "github.com/Autumn-27/norma/") {
+					sites = append(sites, fmt.Sprintf("%s:%d linkname to %s", rel, fset.Position(c.Pos()).Line, fields[2]))
+				}
+			}
 		}
 		local := map[string]map[string]bool{}
 		for _, imp := range f.Imports {
@@ -466,6 +491,27 @@ func TestOneSessionConstructor(t *testing.T) {
 	}
 	if len(sites) != 0 {
 		t.Fatalf("session creation outside %s: %v", allowed, sites)
+	}
+	closure := map[string]bool{}
+	for queue := []string{"cmd/artex"}; len(queue) > 0; queue = queue[1:] {
+		if !closure[queue[0]] {
+			closure[queue[0]] = true
+			queue = append(queue, imports[queue[0]]...)
+		}
+	}
+	out, err := exec.Command("go", "list", "-e", "-deps", "-tags", "embedui", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "../cmd/artex").Output()
+	if err != nil {
+		t.Fatalf("go list -deps ./cmd/artex: %v %s", err, out)
+	}
+	for _, ip := range strings.Fields(string(out)) {
+		if after, ok := strings.CutPrefix(ip, module+"/"); ok {
+			closure[after] = true
+		}
+	}
+	for dir := range closure {
+		if !scanned[dir] {
+			t.Errorf("package %s is in the build of cmd/artex but was not scanned", dir)
+		}
 	}
 }
 
