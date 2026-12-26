@@ -499,14 +499,37 @@ func TestOneSessionConstructor(t *testing.T) {
 			queue = append(queue, imports[queue[0]]...)
 		}
 	}
-	out, err := exec.Command("go", "list", "-e", "-deps", "-tags", "embedui", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "../cmd/artex").Output()
+	const norma = "github.com/Autumn-27/norma/"
+	loops := map[string]bool{norma + "agentcore": true, norma + "harness": true, norma + "subagent": true, norma + "coordinator": true}
+	normaMayImport := map[string]string{norma + "agentcore": norma + "harness", norma + "noaadapter": norma + "agentcore"}
+	pinnedNorma := []string{"agentcore", "compaction", "harness", "hook", "llm", "mcp", "memory", "noa", "noaadapter", "permission", "plan", "skill", "tool", "transcript"}
+	out, err := exec.Command("go", "list", "-e", "-deps", "-tags", "embedui", "-f", `{{if not .Standard}}{{.ImportPath}} {{join .Imports " "}}{{end}}`, "../cmd/artex").Output()
 	if err != nil {
 		t.Fatalf("go list -deps ./cmd/artex: %v %s", err, out)
 	}
-	for _, ip := range strings.Fields(string(out)) {
-		if after, ok := strings.CutPrefix(ip, module+"/"); ok {
-			closure[after] = true
+	var normaPkgs []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
 		}
+		pkg := fields[0]
+		if after, ok := strings.CutPrefix(pkg, module+"/"); ok {
+			closure[after] = true
+			continue
+		}
+		if after, ok := strings.CutPrefix(pkg, norma); ok {
+			normaPkgs = append(normaPkgs, after)
+		}
+		for _, imp := range fields[1:] {
+			if loops[imp] && normaMayImport[pkg] != imp {
+				t.Errorf("%s, outside this module, imports the model loop package %s", pkg, imp)
+			}
+		}
+	}
+	slices.Sort(normaPkgs)
+	if !slices.Equal(normaPkgs, pinnedNorma) {
+		t.Errorf("norma packages in the build of cmd/artex are %v, pinned %v: read any new one for a model loop, then update the list", normaPkgs, pinnedNorma)
 	}
 	for dir := range closure {
 		if !scanned[dir] {
