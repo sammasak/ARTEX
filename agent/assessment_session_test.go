@@ -18,8 +18,10 @@ import (
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/memory"
 	"github.com/Autumn-27/norma/noaadapter"
 	"github.com/Autumn-27/norma/permission"
+	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -74,11 +76,25 @@ var assessmentRoles = []assessmentRole{
 	}, oneShotRun},
 }
 
+var pinnedRows = map[string][]string{
+	roleNone: {},
+	roleWorker: {
+		"Read", "LS", "TodoWrite", "record_fact", "report_finding", "list_findings",
+		"list_facts", "node_detail", "graph_overview", "list_assets",
+	},
+	rolePlanner: {
+		"graph_overview", "list_findings", "list_facts", "node_detail", "expand_digest", "list_goals",
+		"get_worker_output", "get_worker_trace", "search_all_worker_traces", "add_intent",
+		"prove_goal", "report_finding", "list_assets", "Read", "LS", "Glob", "Grep", "TodoWrite",
+	},
+	roleGoals: {"set_goals", "set_constraints"},
+}
+
 var forbiddenToolNames = []string{
 	"Bash", "Write", "Edit", "MultiEdit", "Sleep", "shell_open", "shell_send", "shell_close",
 	"Monitor", "TaskOutput", "TaskStop", "TaskList", "custom_probe", "mcp__srv__probe",
 	actool.ExecuteExtraToolName, actool.SearchExtraToolsName, "web_search", "WebSearch", "WebFetch",
-	"ask_operator", "AskUserQuestion", "Skill", "EnterPlanMode", "ExitPlanMode", "RecordMemory",
+	"ask_operator", "AskUserQuestion", "Skill", "EnterPlanMode", "ExitPlanMode", "RecordMemory", "RecallMemory",
 	"insert_assets", "add_company_scope", "add_task_scope", "save_task_credential",
 	"list_task_credentials", "add_hint", "steer_work", "kill_work", "goal_met",
 }
@@ -173,6 +189,9 @@ func stockLikeOptions(model *scriptedModel, impl []actool.CoreTool, runDir strin
 		EnableWebSearch: true,
 		Todos:           actool.NewTodoStore(),
 		AskUser:         func(context.Context, actool.Question) actool.Answer { return actool.Answer{} },
+		Skills:          skill.NewRegistry(skill.Skill{Name: "probe", Description: "probe", Instructions: "probe"}),
+		Plan:            &agentcore.PlanOptions{},
+		Memory:          &agentcore.MemoryOptions{Store: memory.NewStore(filepath.Join(filepath.Dir(runDir), "memory"))},
 		PermissionMode:  permission.ModeBypass,
 		WorkingDir:      runDir,
 		MaxTurns:        3,
@@ -206,10 +225,7 @@ func TestAssessmentRolesGetOnlyTheirTools(t *testing.T) {
 			if model.calls < 2 {
 				t.Fatalf("the model was called %d times, want the tool round and a reply", model.calls)
 			}
-			want := assessmentTools[spec.role]
-			if want == nil {
-				want = []string{}
-			}
+			want := pinnedRows[spec.role]
 			if got := model.toolNames[0]; !slices.Equal(got, want) {
 				t.Fatalf("callable tools %v, want exactly %v", got, want)
 			}
@@ -390,6 +406,11 @@ func TestOneSessionConstructor(t *testing.T) {
 	creators := map[string]map[string]bool{
 		"github.com/Autumn-27/norma/agentcore": {"NewSession": true, "Run": true},
 		"github.com/Autumn-27/norma/harness":   {"Query": true},
+		"github.com/Autumn-27/norma/subagent":  {"Run": true, "NewTool": true},
+	}
+	banned := map[string]bool{
+		"github.com/Autumn-27/norma/subagent":    true,
+		"github.com/Autumn-27/norma/coordinator": true,
 	}
 	var sites []string
 	fset := token.NewFileSet()
@@ -411,6 +432,9 @@ func TestOneSessionConstructor(t *testing.T) {
 		local := map[string]map[string]bool{}
 		for _, imp := range f.Imports {
 			path, _ := strconv.Unquote(imp.Path.Value)
+			if banned[path] && rel != allowed {
+				sites = append(sites, fmt.Sprintf("%s: import of %s", rel, path))
+			}
 			names, ok := creators[path]
 			if !ok {
 				continue

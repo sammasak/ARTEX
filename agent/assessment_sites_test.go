@@ -109,10 +109,7 @@ func TestAssessmentSitesOfferTheirRows(t *testing.T) {
 			f := newHookReachFixture(t)
 			prov := &toolListProvider{}
 			driveSite(t, c.site, f, prov)
-			want := assessmentTools[c.role]
-			if want == nil {
-				want = []string{}
-			}
+			want := pinnedRows[c.role]
 			if len(prov.seen) == 0 {
 				t.Fatal("the site never called the model")
 			}

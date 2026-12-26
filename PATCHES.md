@@ -15,12 +15,14 @@
 
 Roles and their lists, in `agent/assessment_session.go`: worker 10 tools, planner 18, goals 2; main, chat, triggered agents and the connection test get none.
 
+The patch picks each session's tools from its row before upstream's per-agent tools table and `findingWorkflowTools` apply, so those operator settings have no effect on the sessions it builds.
+
 Upstream files touched (lines added/removed):
 - Call sites, one line each: `agent/assembly.go` +1/-1 (`ToolAugment()` to `assessmentToolAugment()`), `agent/noa.go` +1/-1 (`assessmentNoaAllowed`), `agent/capture.go`, `agent/chat.go`, `agent/goals.go`, `agent/mainagent.go`, `agent/planner.go`, `agent/provider.go`, `agent/worker.go` +1/-1 each (`agentcore.NewSession`, `agentcore.Run` or `captureRun` to `newAgentSession`, `runAgentSession` or `captureRunAs`).
 - Upstream tests flipped to the new behaviour: `agent/hooks_reach_test.go` +19/-9, `agent/webfetch_dialer_test.go` +6/-13, `agent/webfetch_redirect_test.go` +4/-7, `server/target_gate_scope_test.go` +9/-5.
 - Upstream tests skipped, one `t.Skip` line each: `agent/noa_budget_test.go` +3, `agent/review_context_test.go` +1, `agent/side_questions_test.go` +1, and in `server` (the 12 below, less the rewritten one) `assembly_test.go` +1, `customtool_dial_test.go` +1, `customtool_target_gate_test.go` +4, `finding_retests_test.go` +2, `finding_workflow_test.go` +1, `target_gate_flag_test.go` +1, `target_redirect_test.go` +1.
 
-Guarded by the gate tests: `TestAssessmentRolesGetOnlyTheirTools`, `TestAssessmentSitesOfferTheirRows`, `TestAssessmentToolListFailsClosed`, `TestAugmentToolsNeverCallsTheAugmentHook`, `TestAssessmentFileToolsStayInRunDir`, `TestAssessmentGrepStartsNoChild`, `TestOneSessionConstructor`, `TestAssessmentNoaStaysOff`.
+Guarded by the gate tests: `TestAssessmentRolesGetOnlyTheirTools`, `TestAssessmentSitesOfferTheirRows`, `TestAssessmentToolListFailsClosed`, `TestAugmentToolsNeverCallsTheAugmentHook`, `TestAssessmentFileToolsStayInRunDir`, `TestAssessmentGrepStartsNoChild`, `TestOneSessionConstructor`, `TestAssessmentNoaStaysOff`. `TestOneSessionConstructor` also fails on any import of `norma/subagent` or `norma/coordinator` outside `agent/assessment_session.go`, since both run their own model loop over a caller's registry; the role rows are pinned as literals in the tests.
 
 Expected conflict points at an upstream sync, measured by local merges from `ab40834`:
 - v0.7.0: none.
