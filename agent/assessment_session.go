@@ -80,6 +80,9 @@ func assessmentToolList(spec agentSession, todos *actool.TodoStore) []actool.Cor
 		}
 		out = append(out, guardPanic(t))
 	}
+	if spec.role == roleWorker && manifestFetch != nil {
+		out = append(out, guardPanic(manifestFetch.tool()))
+	}
 	return out
 }
 
