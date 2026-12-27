@@ -232,7 +232,7 @@ func (m testManifest) json() string {
 		`"limits":{"requests":%d,"response_bytes":%d,"in_flight":%d,"response_bytes_each":%d,"redirects":%d,"capture_bytes":67108864},`+
 		`"fetch_end":%q,"model":{"endpoint":%q,"id":"qwen"},"package":"/nix/store/x-artex","settings_sha256":"00","firewall_sha256":"00"%s}`,
 		mode, strings.Join(tuples, ","), def(m.requests, 1000), def(m.bytes, 200<<20), def(m.inFlight, 1), def(m.each, 2<<20),
-		redirects, end.UTC().Format(time.RFC3339), model, m.extra)
+		redirects, end.UTC().Format(time.RFC3339Nano), model, m.extra)
 }
 
 func writeManifest(t *testing.T, body string) string {
@@ -290,6 +290,10 @@ func TestFetchManifestInvalidOffersNoTool(t *testing.T) {
 	if err := os.WriteFile(unreadable, []byte(valid.json()), 0o000); err != nil {
 		t.Fatal(err)
 	}
+	if os.Geteuid() == 0 {
+		// root reads a 0o000 file; a path below a file cannot be opened by anyone.
+		unreadable = filepath.Join(unreadable, "manifest.json")
+	}
 	cases := []struct{ name, path string }{
 		{"missing", filepath.Join(dir, "absent.json")},
 		{"unreadable", unreadable},
@@ -301,6 +305,7 @@ func TestFetchManifestInvalidOffersNoTool(t *testing.T) {
 		{"plan-only", writeManifest(t, testManifest{tuples: valid.tuples, mode: "plan-only"}.json())},
 		{"fetch end passed", writeManifest(t, testManifest{tuples: valid.tuples, fetchEnd: time.Now().Add(-time.Minute)}.json())},
 		{"tuple is the model endpoint", writeManifest(t, testManifest{tuples: valid.tuples, model: fmt.Sprintf("http://app.example.test:%d", target.port())}.json())},
+		{"tuple is the model endpoint with a trailing dot", writeManifest(t, testManifest{tuples: valid.tuples, model: "http://app.example.test.:11434"}.json())},
 		{"model endpoint at a tuple address", writeManifest(t, testManifest{tuples: valid.tuples, model: fmt.Sprintf("http://127.0.0.1:%d", target.port())}.json())},
 		{"requests over 1000", writeManifest(t, testManifest{tuples: valid.tuples, requests: 1001}.json())},
 		{"bytes over 200 MiB", writeManifest(t, testManifest{tuples: valid.tuples, bytes: 200<<20 + 1}.json())},
@@ -445,6 +450,14 @@ func TestFetchRefusesOffManifest(t *testing.T) {
 		out, isErr := fetchCall(t, f, u)
 		if !isErr {
 			t.Errorf("%q was fetched: %s", u, out)
+		}
+	}
+	for _, u := range []string{
+		fmt.Sprintf("http://model.example.test:%d/v1/chat", model.port()),
+		fmt.Sprintf("http://MODEL.example.test.:%d/", target.port()),
+	} {
+		if out, _ := fetchCall(t, f, u); !strings.Contains(out, "model endpoint") {
+			t.Errorf("%q not refused as the model endpoint: %s", u, out)
 		}
 	}
 	if n := target.connections(); n != 1 {
@@ -734,6 +747,15 @@ func TestFetchStopsAStalledServer(t *testing.T) {
 	if stalled.connections() != 1 {
 		t.Fatalf("%d connections", stalled.connections())
 	}
+	// With the 30 s timeout kept, the fetch end ends a call admitted just before it.
+	g := mustFetcher(t, testManifest{tuples: []testTuple{{"http", "app.example.test", "127.0.0.1", stalled.port()}}, fetchEnd: time.Now().Add(300 * time.Millisecond)})
+	start = time.Now()
+	if out, isErr := fetchCall(t, g, stalled.url("/stall")); !isErr {
+		t.Fatalf("a stalled call returned success: %q", out)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("the call ran %v past a fetch end 300 ms away", d)
+	}
 }
 
 func TestFetchStopsAStalledBody(t *testing.T) {
@@ -757,10 +779,16 @@ func TestFetchStopsAStalledBody(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	f := mustFetcher(t, testManifest{tuples: []testTuple{{"http", "app.example.test", "127.0.0.1", port}}})
 	f.callTimeout = 200 * time.Millisecond
-	start := time.Now()
-	fetchCall(t, f, fmt.Sprintf("http://app.example.test:%d/", port))
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("the call took %v", d)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		in, _ := json.Marshal(map[string]any{"url": fmt.Sprintf("http://app.example.test:%d/", port)})
+		f.tool().Call(context.Background(), in, &actool.ToolContext{})
+	}()
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a stalled body held the call past 3 s")
 	}
 }
 
@@ -786,8 +814,13 @@ func TestFetchEndsTupleAfterFiveThrottles(t *testing.T) {
 	if out, isErr := fetchCall(t, f, app("/ok")); isErr {
 		t.Fatalf("a 200 after four throttles: %s", out)
 	}
+	// The 200 reset the streak: five more throttles are all dialled.
 	for i := 0; i < throttleStreakLimit; i++ {
+		before := target.connections()
 		fetchCall(t, f, app("/busy"))
+		if target.connections() != before+1 {
+			t.Fatalf("throttle %d after the reset was not dialled", i+1)
+		}
 	}
 	before := target.connections()
 	if out, isErr := fetchCall(t, f, app("/ok")); !isErr {

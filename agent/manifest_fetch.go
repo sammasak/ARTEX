@@ -184,7 +184,7 @@ func newManifestFetcher(m manifestFile, now func() time.Time) (*manifestFetcher,
 	if err != nil || (model.Scheme != "http" && model.Scheme != "https") || model.Hostname() == "" {
 		return nil, errors.New("model endpoint is not an http(s) URL")
 	}
-	modelHost := strings.ToLower(model.Hostname())
+	modelHost := strings.TrimSuffix(strings.ToLower(model.Hostname()), ".")
 	var modelAddr netip.AddrPort
 	if a, err := netip.ParseAddr(modelHost); err == nil {
 		if p, ok := effectivePort(model.Scheme, model.Port()); ok {
@@ -330,7 +330,7 @@ func authorityIs(rest, host string) bool {
 // run's totals only. On success it reserves the request in the totals.
 func (f *manifestFetcher) admit(u *url.URL) (fetchTuple, string) {
 	host := strings.ToLower(u.Hostname())
-	if host == f.modelHost {
+	if strings.TrimSuffix(host, ".") == f.modelHost {
 		return fetchTuple{}, "the destination is the model endpoint"
 	}
 	port, ok := effectivePort(u.Scheme, u.Port())
@@ -448,7 +448,8 @@ func (f *manifestFetcher) call(ctx context.Context, rawURL string) (actool.Resul
 	case <-ctx.Done():
 		return refusedFetch("the call was cancelled while another fetch ran"), nil
 	}
-	cctx, cancel := context.WithTimeout(ctx, f.callTimeout)
+	// The call ends at the call timeout or the fetch end, whichever is first.
+	cctx, cancel := context.WithTimeout(ctx, min(f.callTimeout, f.fetchEnd.Sub(f.now())))
 	defer cancel()
 	for hop := 0; ; hop++ {
 		t, why := f.admit(u)
@@ -491,7 +492,7 @@ func (f *manifestFetcher) call(ctx context.Context, rawURL string) (actool.Resul
 		b.WriteString("\n")
 		b.Write(body)
 		if int64(len(body)) == f.eachCap {
-			fmt.Fprintf(&b, "\n[body truncated at %d bytes]", f.eachCap)
+			fmt.Fprintf(&b, "\n[body reached the %d-byte limit; it may be truncated]", f.eachCap)
 		}
 		if rerr != nil {
 			b.WriteString("\n[body read ended: " + rerr.Error() + "]")
