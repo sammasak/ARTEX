@@ -40,11 +40,14 @@ var confinedFileTools = map[string]bool{"Read": true, "LS": true, "Glob": true, 
 
 // agentSession names the role of a session and where its tools come from: impl
 // holds the role's own tool implementations (the ToolSet's tools), workBase the
-// data directory the confined file tools open the run directory under.
+// data directory the confined file tools open the run directory under; a
+// worker's exchanges and taskID are where its WebFetch stores its exchanges.
 type agentSession struct {
-	role     string
-	impl     []actool.CoreTool
-	workBase string
+	role      string
+	impl      []actool.CoreTool
+	workBase  string
+	exchanges exchangeStore
+	taskID    int64
 }
 
 // assessmentToolList builds the role's tools by name. Any name it cannot build
@@ -80,8 +83,8 @@ func assessmentToolList(spec agentSession, todos *actool.TodoStore) []actool.Cor
 		}
 		out = append(out, guardPanic(t))
 	}
-	if spec.role == roleWorker && manifestFetch != nil {
-		out = append(out, guardPanic(manifestFetch.tool()))
+	if spec.role == roleWorker && manifestFetch != nil && spec.exchanges != nil && spec.taskID > 0 {
+		out = append(out, guardPanic(manifestFetch.tool(spec.exchanges, spec.taskID)))
 	}
 	return out
 }

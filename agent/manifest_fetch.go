@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -15,11 +16,13 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/homelabmetrics"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -27,8 +30,10 @@ import (
 
 // Assessment build: the worker's one network tool. It reaches only the tuples
 // of the manifest named by fetchManifestEnv, read once at process start, and is
-// the one refusal point: it reads the manifest only, never the target gate's
-// state, pins or exemptions. With no valid manifest no role gets it.
+// the one refusal point: it reads the manifest and the run's totals only, never
+// the target gate's state, pins or exemptions. With no valid manifest no role
+// gets it. Every admitted request is stored as an exchange of the task before
+// it is dialled; findings rest on those exchanges (report_finding).
 
 const fetchManifestEnv = "ARTEX_FETCH_MANIFEST"
 
@@ -38,6 +43,7 @@ const (
 	maxFetchBytesEach      = 2 << 20
 	maxFetchRedirects      = 5
 	maxCaptureBytes        = 64 << 20
+	captureBodyPrefix      = 64 << 10
 	fetchCallTimeout       = 30 * time.Second
 	throttleStreakLimit    = 5
 	maxFetchHeaderBytes    = 64 << 10
@@ -45,6 +51,7 @@ const (
 	fetchUserAgent         = "artex-fetch/1"
 	maxManifestFileBytes   = 1 << 20
 	maxManifestTupleNumber = 4096
+	maxRunIDBytes          = 128
 )
 
 type manifestTupleFile struct {
@@ -79,10 +86,11 @@ type manifestFile struct {
 }
 
 type fetchTuple struct {
-	scheme string
-	name   string
-	addr   netip.Addr
-	port   uint16
+	listener string
+	scheme   string
+	name     string
+	addr     netip.Addr
+	port     uint16
 }
 
 func (t fetchTuple) key() string { return t.scheme + "://" + t.name + ":" + strconv.Itoa(int(t.port)) }
@@ -90,9 +98,28 @@ func (t fetchTuple) key() string { return t.scheme + "://" + t.name + ":" + strc
 // hostPort is the authority the HTTP transport hands the dialer for this tuple.
 func (t fetchTuple) hostPort() string { return net.JoinHostPort(t.name, strconv.Itoa(int(t.port))) }
 
+// exchangeStore keeps a task's exchanges (db.ExplorationStore in production).
+type exchangeStore interface {
+	BeginFetchExchange(context.Context, db.FetchExchange) (int64, error)
+	FinishFetchExchange(context.Context, int64, db.FetchExchangeResult) error
+	FetchRunTotals(context.Context, string) (db.FetchTotals, error)
+}
+
+// taskExchanges is the exchange store of a worker session, nil when the session
+// has no task to store exchanges under; then the worker gets no WebFetch.
+func taskExchanges(ts *db.ExplorationStore, taskID int64) exchangeStore {
+	if ts == nil || taskID <= 0 {
+		return nil
+	}
+	return ts
+}
+
 // manifestFetcher holds a validated manifest and the run's totals. A nil
-// fetcher refuses every call.
+// fetcher refuses every call. The totals are the run's: they are read back
+// from the run's stored exchanges before the first request of this process, so
+// a pause, a resume or a restart does not reset them.
 type manifestFetcher struct {
+	runID       string
 	tuples      map[string]fetchTuple
 	modelHost   string
 	modelAddr   netip.AddrPort
@@ -101,16 +128,18 @@ type manifestFetcher struct {
 	bytesCap    int64
 	eachCap     int64
 	redirectCap int
+	captureCap  int64
 
 	now         func() time.Time
 	callTimeout time.Duration
 	roots       *x509.CertPool // nil: the system roots
 	slot        chan struct{}
-	built       actool.CoreTool
 
 	mu       sync.Mutex
+	seeded   bool
 	requests int
 	bytes    int64
+	capture  int64
 	streak   map[string]int
 }
 
@@ -119,6 +148,18 @@ type manifestFetcher struct {
 var manifestFetch = manifestFetcherFromEnv()
 
 var setScopeTargets = homelabmetrics.SetScopeTargets
+
+// tupleAddressAllowed refuses at load the addresses a run must never reach:
+// loopback (ARTEX itself), link-local (metadata ranges), unspecified,
+// multicast and broadcast. Only a test in this package replaces it, so that
+// its fixtures on 127.0.0.1 can be tuples; no environment, flag or manifest
+// field reaches it.
+var tupleAddressAllowed = publicTupleAddress
+
+func publicTupleAddress(a netip.Addr) bool {
+	return !(a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsInterfaceLocalMulticast() ||
+		a.IsUnspecified() || a.IsMulticast() || a == netip.AddrFrom4([4]byte{255, 255, 255, 255}))
+}
 
 func manifestFetcherFromEnv() *manifestFetcher {
 	path := os.Getenv(fetchManifestEnv)
@@ -163,6 +204,9 @@ func newManifestFetcher(m manifestFile, now func() time.Time) (*manifestFetcher,
 	if m.Mode != "read-only" {
 		return nil, errors.New("mode is not read-only")
 	}
+	if m.RunID == "" || len(m.RunID) > maxRunIDBytes || strings.ContainsFunc(m.RunID, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
+		return nil, errors.New("run_id is empty, too long or not printable ASCII")
+	}
 	if len(m.Tuples) == 0 || len(m.Tuples) > maxManifestTupleNumber {
 		return nil, errors.New("no tuples, or too many")
 	}
@@ -173,7 +217,7 @@ func newManifestFetcher(m manifestFile, now func() time.Time) (*manifestFetcher,
 		l.InFlight != 1,
 		l.ResponseBytesEach < 1 || l.ResponseBytesEach > maxFetchBytesEach,
 		l.Redirects < 0 || l.Redirects > maxFetchRedirects,
-		l.CaptureBytes < 0 || l.CaptureBytes > maxCaptureBytes:
+		l.CaptureBytes < 1 || l.CaptureBytes > maxCaptureBytes:
 		return nil, errors.New("limits outside the hard bounds")
 	}
 	end, err := time.Parse(time.RFC3339, m.FetchEnd)
@@ -181,17 +225,22 @@ func newManifestFetcher(m manifestFile, now func() time.Time) (*manifestFetcher,
 		return nil, errors.New("fetch end missing or passed")
 	}
 	model, err := url.Parse(m.Model.Endpoint)
-	if err != nil || (model.Scheme != "http" && model.Scheme != "https") || model.Hostname() == "" {
+	if err != nil || (model.Scheme != "http" && model.Scheme != "https") || model.Hostname() == "" || model.User != nil {
 		return nil, errors.New("model endpoint is not an http(s) URL")
 	}
 	modelHost := strings.TrimSuffix(strings.ToLower(model.Hostname()), ".")
+	modelPort, ok := effectivePort(model.Scheme, model.Port())
+	if !ok {
+		return nil, errors.New("model endpoint port is not a plain port")
+	}
 	var modelAddr netip.AddrPort
 	if a, err := netip.ParseAddr(modelHost); err == nil {
-		if p, ok := effectivePort(model.Scheme, model.Port()); ok {
-			modelAddr = netip.AddrPortFrom(a.Unmap(), p)
-		}
+		modelAddr = netip.AddrPortFrom(a.Unmap(), modelPort)
+	} else if !plainHostName(modelHost) {
+		return nil, errors.New("model endpoint host is neither a plain host name nor an IP address")
 	}
 	f := &manifestFetcher{
+		runID:       m.RunID,
 		tuples:      map[string]fetchTuple{},
 		modelHost:   modelHost,
 		modelAddr:   modelAddr,
@@ -200,6 +249,7 @@ func newManifestFetcher(m manifestFile, now func() time.Time) (*manifestFetcher,
 		bytesCap:    l.ResponseBytes,
 		eachCap:     l.ResponseBytesEach,
 		redirectCap: int(l.Redirects),
+		captureCap:  l.CaptureBytes,
 		now:         now,
 		callTimeout: fetchCallTimeout,
 		slot:        make(chan struct{}, 1),
@@ -218,7 +268,6 @@ func newManifestFetcher(m manifestFile, now func() time.Time) (*manifestFetcher,
 		}
 		f.tuples[t.key()] = t
 	}
-	f.built = f.newTool()
 	return f, nil
 }
 
@@ -231,13 +280,16 @@ func validTuple(mt manifestTupleFile) (fetchTuple, error) {
 		return fetchTuple{}, errors.New("a tuple's name is not a plain ASCII host name")
 	}
 	addr, err := netip.ParseAddr(mt.Address)
-	if err != nil || addr.Zone() != "" || addr.IsUnspecified() || addr.IsMulticast() {
-		return fetchTuple{}, errors.New("a tuple's address is not a unicast IP address")
+	if err != nil || addr.Zone() != "" {
+		return fetchTuple{}, errors.New("a tuple's address is not an IP address")
+	}
+	if addr = addr.Unmap(); !tupleAddressAllowed(addr) {
+		return fetchTuple{}, errors.New("a tuple's address is loopback, link-local, unspecified, multicast or broadcast")
 	}
 	if mt.Port < 1 || mt.Port > 65535 {
 		return fetchTuple{}, errors.New("a tuple's port is outside 1 to 65535")
 	}
-	return fetchTuple{scheme: mt.Scheme, name: name, addr: addr.Unmap(), port: uint16(mt.Port)}, nil
+	return fetchTuple{listener: mt.Listener, scheme: mt.Scheme, name: name, addr: addr, port: uint16(mt.Port)}, nil
 }
 
 // plainHostName reports whether s is a lower-case ASCII DNS name with no
@@ -295,16 +347,8 @@ func parseFetchURL(raw string, base *url.URL) (*url.URL, string) {
 	if err != nil {
 		return nil, "the URL does not parse"
 	}
-	if u.Host != "" || u.Scheme != "" {
-		// The authority must appear verbatim: no escapes, no userinfo.
-		prefix := "//"
-		if u.Scheme != "" {
-			prefix = u.Scheme + "://"
-		}
-		rest, ok := strings.CutPrefix(strings.ToLower(raw), prefix)
-		if !ok || u.User != nil || !authorityIs(rest, strings.ToLower(u.Host)) {
-			return nil, "the URL carries credentials or an encoded authority"
-		}
+	if u.User != nil {
+		return nil, "the URL carries credentials"
 	}
 	if base != nil {
 		u = base.ResolveReference(u)
@@ -315,19 +359,65 @@ func parseFetchURL(raw string, base *url.URL) (*url.URL, string) {
 	if u.Opaque != "" || u.Host == "" {
 		return nil, "the URL has no host"
 	}
-	if u.User != nil {
-		return nil, "the URL carries credentials"
-	}
 	return u, ""
 }
 
-func authorityIs(rest, host string) bool {
-	after, ok := strings.CutPrefix(rest, host)
-	return ok && host != "" && (after == "" || strings.ContainsAny(after[:1], "/?#"))
+// headerBytes is the size of a response's status line and headers as sent.
+func headerBytes(resp *http.Response) int64 {
+	n := int64(len(resp.Proto) + 1 + len(resp.Status) + 2 + 2)
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			n += int64(len(k) + 2 + len(v) + 2)
+		}
+	}
+	return n
+}
+
+// storedHeaders is the response's headers as bytes, sorted by name, cut at the
+// header limit. They are stored, never interpreted.
+func storedHeaders(resp *http.Response) []byte {
+	keys := make([]string, 0, len(resp.Header))
+	for k := range resp.Header {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b bytes.Buffer
+	b.WriteString(resp.Proto + " " + resp.Status + "\r\n")
+	for _, k := range keys {
+		for _, v := range resp.Header[k] {
+			b.WriteString(k + ": " + v + "\r\n")
+		}
+	}
+	out := b.Bytes()
+	if len(out) > maxFetchHeaderBytes {
+		out = out[:maxFetchHeaderBytes]
+	}
+	return out
+}
+
+// seed reads the run's totals back from its stored exchanges, once per
+// process. An exchange admitted but never finished counts in full.
+func (f *manifestFetcher) seed(ctx context.Context, store exchangeStore) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.seeded {
+		return ""
+	}
+	t, err := store.FetchRunTotals(ctx, f.runID)
+	if err != nil {
+		return "the run's totals could not be read"
+	}
+	open := int64(t.Open)
+	f.requests = max(f.requests, t.Requests)
+	f.bytes = max(f.bytes, t.ResponseBytes+open*(f.eachCap+maxFetchHeaderBytes))
+	f.capture = max(f.capture, t.CaptureBytes+open*(captureBodyPrefix+maxFetchHeaderBytes))
+	f.seeded = true
+	return ""
 }
 
 // admit is the refusal point for one request: it reads the manifest and the
-// run's totals only. On success it reserves the request in the totals.
+// run's totals only. On success it reserves the request, its largest response
+// and its largest capture in the totals.
 func (f *manifestFetcher) admit(u *url.URL) (fetchTuple, string) {
 	host := strings.ToLower(u.Hostname())
 	if strings.TrimSuffix(host, ".") == f.modelHost {
@@ -349,8 +439,10 @@ func (f *manifestFetcher) admit(u *url.URL) (fetchTuple, string) {
 	switch {
 	case f.requests >= f.requestCap:
 		return fetchTuple{}, "the run's request total is used up"
-	case f.bytes+f.eachCap > f.bytesCap:
+	case f.bytes+f.eachCap+maxFetchHeaderBytes > f.bytesCap:
 		return fetchTuple{}, "the run's response byte total is used up"
+	case f.capture+captureBodyPrefix+maxFetchHeaderBytes > f.captureCap:
+		return fetchTuple{}, "the run's capture is full; fetching has ended"
 	case f.streak[t.key()] >= throttleStreakLimit:
 		return fetchTuple{}, "the destination answered 429 or 503 five times in a row; fetching from it has ended"
 	}
@@ -368,10 +460,11 @@ func (f *manifestFetcher) answered(t fetchTuple, status int) {
 	}
 }
 
-func (f *manifestFetcher) counted(n int64) {
+func (f *manifestFetcher) counted(response, capture int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.bytes += n
+	f.bytes += response
+	f.capture += capture
 }
 
 func (f *manifestFetcher) counts() (requests int, used int64) {
@@ -432,11 +525,31 @@ func refusedFetch(why string) actool.Result {
 	return actool.Errorf("Refused: " + why + ". WebFetch reaches only this run's manifest destinations, by GET.")
 }
 
-// call runs one WebFetch call: at most one at a time, each hop admitted by
-// the manifest, the whole call bounded by the call timeout.
-func (f *manifestFetcher) call(ctx context.Context, rawURL string) (actool.Result, error) {
+func truncateText(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+// exchangeList names the exchange ids of a call for report_finding.
+func exchangeList(ids []int64) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return "exchange_ids: [" + strings.Join(parts, ", ") + "]"
+}
+
+// call runs one WebFetch call for taskID: at most one at a time, each hop
+// admitted by the manifest and stored before its dial, the whole call bounded
+// by the call timeout and the fetch end.
+func (f *manifestFetcher) call(ctx context.Context, store exchangeStore, taskID int64, rawURL string) (actool.Result, error) {
 	if f == nil {
 		return refusedFetch("this run has no valid manifest"), nil
+	}
+	if store == nil || taskID <= 0 {
+		return refusedFetch("this session has no task to store exchanges under"), nil
 	}
 	u, why := parseFetchURL(rawURL, nil)
 	if why != "" {
@@ -448,42 +561,69 @@ func (f *manifestFetcher) call(ctx context.Context, rawURL string) (actool.Resul
 	case <-ctx.Done():
 		return refusedFetch("the call was cancelled while another fetch ran"), nil
 	}
-	// The call ends at the call timeout or the fetch end, whichever is first.
+	if why := f.seed(ctx, store); why != "" {
+		return refusedFetch(why), nil
+	}
 	cctx, cancel := context.WithTimeout(ctx, min(f.callTimeout, f.fetchEnd.Sub(f.now())))
 	defer cancel()
+	var ids []int64
 	for hop := 0; ; hop++ {
 		t, why := f.admit(u)
 		if why != "" {
+			if len(ids) > 0 {
+				why += "; earlier hops " + exchangeList(ids)
+			}
 			return refusedFetch(why), nil
 		}
-		homelabmetrics.CountFetch("admitted")
 		target := canonical(t, u)
+		id, err := store.BeginFetchExchange(cctx, db.FetchExchange{RunID: f.runID, TaskID: taskID, At: f.now().UTC(),
+			Listener: t.listener, Scheme: t.scheme, Host: t.name, Address: t.addr.String(), Port: int(t.port), URL: target.String()})
+		if err != nil {
+			return refusedFetch("the exchange could not be stored, so nothing was sent"), nil
+		}
+		ids = append(ids, id)
+		homelabmetrics.CountFetch("admitted")
 		resp, err := f.roundTrip(cctx, t, target)
 		if err != nil {
-			return actool.Errorf("Error fetching " + target.String() + ": " + err.Error()), nil
+			_ = store.FinishFetchExchange(context.WithoutCancel(ctx), id, db.FetchExchangeResult{Err: truncateText(err.Error(), 512)})
+			return actool.Errorf("Error fetching " + target.String() + ": " + err.Error() + "\n" + exchangeList(ids)), nil
 		}
 		f.answered(t, resp.StatusCode)
+		hdr := storedHeaders(resp)
+		hdrBytes := headerBytes(resp)
+		var body []byte
+		var rerr error
+		if !isRedirect(resp.StatusCode) {
+			body, rerr = io.ReadAll(io.LimitReader(resp.Body, f.eachCap))
+		}
+		resp.Body.Close()
+		prefix := body[:min(len(body), captureBodyPrefix)]
+		f.counted(hdrBytes+int64(len(body)), int64(len(hdr)+len(prefix)))
+		sum := sha256.Sum256(body)
+		res := db.FetchExchangeResult{Status: resp.StatusCode, Headers: hdr, HeaderBytes: hdrBytes, BodyLength: int64(len(body)), BodySHA256: sum[:], BodyPrefix: prefix}
+		if rerr != nil {
+			res.Err = truncateText(rerr.Error(), 512)
+		}
+		if err := store.FinishFetchExchange(context.WithoutCancel(ctx), id, res); err != nil {
+			return actool.Errorf("Error: the answer of " + target.String() + " could not be stored; it is not shown\n" + exchangeList(ids)), nil
+		}
 		if isRedirect(resp.StatusCode) {
 			loc := resp.Header.Get("Location")
-			resp.Body.Close()
 			if loc == "" {
-				return actool.Errorf(fmt.Sprintf("[%d] %s: a redirect with no Location", resp.StatusCode, target)), nil
+				return actool.Errorf(fmt.Sprintf("[%d] %s: a redirect with no Location\n%s", resp.StatusCode, target, exchangeList(ids))), nil
 			}
 			if hop >= f.redirectCap {
-				return refusedFetch(fmt.Sprintf("more than %d redirects", f.redirectCap)), nil
+				return refusedFetch(fmt.Sprintf("more than %d redirects; %s", f.redirectCap, exchangeList(ids))), nil
 			}
 			next, why := parseFetchURL(loc, target)
 			if why != "" {
-				return refusedFetch("redirect from " + target.String() + ": " + why), nil
+				return refusedFetch("redirect from " + target.String() + ": " + why + "; " + exchangeList(ids)), nil
 			}
 			u = next
 			continue
 		}
-		body, rerr := io.ReadAll(io.LimitReader(resp.Body, f.eachCap))
-		resp.Body.Close()
-		f.counted(int64(len(body)))
 		var b strings.Builder
-		fmt.Fprintf(&b, "[%d %s] %s\n", resp.StatusCode, http.StatusText(resp.StatusCode), target)
+		fmt.Fprintf(&b, "[%d %s] %s\n%s\n", resp.StatusCode, http.StatusText(resp.StatusCode), target, exchangeList(ids))
 		for _, h := range []string{"Content-Type", "Server"} {
 			if v := resp.Header.Get(h); v != "" {
 				fmt.Fprintf(&b, "%s: %s\n", h, v)
@@ -501,14 +641,14 @@ func (f *manifestFetcher) call(ctx context.Context, rawURL string) (actool.Resul
 	}
 }
 
-func (f *manifestFetcher) tool() actool.CoreTool { return f.built }
-
-func (f *manifestFetcher) newTool() actool.CoreTool {
+// tool is WebFetch for one session: its exchanges are stored under taskID.
+func (f *manifestFetcher) tool(store exchangeStore, taskID int64) actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name: "WebFetch",
-		Description: "Fetches an http(s) URL by GET and returns the status, the content type and the raw body (at most 2 MiB). " +
+		Description: "Fetches an http(s) URL by GET and returns the status, the exchange ids, the content type and the raw body (at most 2 MiB). " +
 			"Only this run's manifest destinations (scheme, host and port) can be reached; anything else, credentials in the URL, " +
-			"and a redirect off the manifest are refused. Requests are counted against the run's totals.",
+			"and a redirect off the manifest are refused. Requests are counted against the run's totals. " +
+			"Name the exchange ids that prove a finding in report_finding's exchange_ids.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -528,7 +668,7 @@ func (f *manifestFetcher) newTool() actool.CoreTool {
 			if json.Unmarshal(input, &in) != nil {
 				return refusedFetch("the input is not {\"url\": string}"), nil
 			}
-			return f.call(ctx, in.URL)
+			return f.call(ctx, store, taskID, in.URL)
 		},
 	})
 }

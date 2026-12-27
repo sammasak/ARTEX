@@ -379,12 +379,14 @@ type RecordFindingInput struct {
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	Counterevidence, ConfidenceRationale                 string // optional; "" = not given
 	AssetIDs                                             []int64
+	FetchExchangeIDs                                     []int64 // homelab patch 4b: non-nil binds these exchanges of TaskID
 }
 
 type RecordedFinding struct {
 	FindingID int64           `json:"finding_id,string"`
 	NodeID    int64           `json:"finding_node_id,string"`
 	Traffic   *FindingTraffic `json:"traffic"`
+	Fetch     *FetchTarget    `json:"fetch_target,omitempty"`
 }
 
 // ctx is passed in by the caller for this transaction (rather than taking
@@ -458,6 +460,11 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, o
 		return nil, err
 	}
 	var err error
+	if in.FetchExchangeIDs != nil {
+		if out.Fetch, err = bindFindingFetchExchangesTx(tx, in.TaskID, out.FindingID, in.FetchExchangeIDs); err != nil {
+			return nil, err
+		}
+	}
 	out.Traffic, err = FindingTrafficTx(tx, out.FindingID)
 	return out, err
 }
