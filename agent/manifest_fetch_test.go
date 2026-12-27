@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,7 +22,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -199,6 +202,8 @@ type testManifest struct {
 	redirect int
 	mode     string
 	extra    string
+	runID    string // "" is r1, "-" is empty
+	capture  int    // 0 is 64 MiB, -1 is 0
 }
 
 func (m testManifest) json() string {
@@ -228,11 +233,25 @@ func (m testManifest) json() string {
 	if redirects == 0 {
 		redirects = 5
 	}
-	return fmt.Sprintf(`{"run_id":"r1","mode":%q,"operation":"GET","tuples":[%s],`+
-		`"limits":{"requests":%d,"response_bytes":%d,"in_flight":%d,"response_bytes_each":%d,"redirects":%d,"capture_bytes":67108864},`+
+	runID := m.runID
+	switch runID {
+	case "":
+		runID = "r1"
+	case "-":
+		runID = ""
+	}
+	capture := m.capture
+	switch capture {
+	case 0:
+		capture = 64 << 20
+	case -1:
+		capture = 0
+	}
+	return fmt.Sprintf(`{"run_id":%q,"mode":%q,"operation":"GET","tuples":[%s],`+
+		`"limits":{"requests":%d,"response_bytes":%d,"in_flight":%d,"response_bytes_each":%d,"redirects":%d,"capture_bytes":%d},`+
 		`"fetch_end":%q,"model":{"endpoint":%q,"id":"qwen"},"package":"/nix/store/x-artex","settings_sha256":"00","firewall_sha256":"00"%s}`,
-		mode, strings.Join(tuples, ","), def(m.requests, 1000), def(m.bytes, 200<<20), def(m.inFlight, 1), def(m.each, 2<<20),
-		redirects, end.UTC().Format(time.RFC3339Nano), model, m.extra)
+		runID, mode, strings.Join(tuples, ","), def(m.requests, 1000), def(m.bytes, 200<<20), def(m.inFlight, 1), def(m.each, 2<<20),
+		redirects, capture, end.UTC().Format(time.RFC3339Nano), model, m.extra)
 }
 
 func writeManifest(t *testing.T, body string) string {
@@ -246,6 +265,7 @@ func writeManifest(t *testing.T, body string) string {
 
 func mustFetcher(t *testing.T, m testManifest) *manifestFetcher {
 	t.Helper()
+	allowLoopbackTuples(t)
 	f, err := loadManifestFetcher(writeManifest(t, m.json()), time.Now)
 	if err != nil {
 		t.Fatalf("load manifest: %v", err)
@@ -253,10 +273,94 @@ func mustFetcher(t *testing.T, m testManifest) *manifestFetcher {
 	return f
 }
 
+// memExchanges is an exchange store in memory, keyed by run.
+type memExchanges struct {
+	mu       sync.Mutex
+	rows     map[int64]*memExchange
+	next     int64
+	failNext bool
+	seed     db.FetchTotals
+}
+
+type memExchange struct {
+	ex  db.FetchExchange
+	res *db.FetchExchangeResult
+}
+
+func newMemExchanges() *memExchanges { return &memExchanges{rows: map[int64]*memExchange{}} }
+
+func (m *memExchanges) BeginFetchExchange(_ context.Context, ex db.FetchExchange) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failNext {
+		return 0, fmt.Errorf("store down")
+	}
+	m.next++
+	m.rows[m.next] = &memExchange{ex: ex}
+	return m.next, nil
+}
+
+func (m *memExchanges) FinishFetchExchange(_ context.Context, id int64, r db.FetchExchangeResult) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.rows[id]
+	if !ok || row.res != nil {
+		return fmt.Errorf("no open exchange %d", id)
+	}
+	row.res = &r
+	return nil
+}
+
+func (m *memExchanges) FetchRunTotals(_ context.Context, runID string) (db.FetchTotals, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := m.seed
+	for _, r := range m.rows {
+		if r.ex.RunID != runID {
+			continue
+		}
+		t.Requests++
+		if r.res == nil {
+			t.Open++
+			continue
+		}
+		t.ResponseBytes += r.res.HeaderBytes + r.res.BodyLength
+		t.CaptureBytes += int64(len(r.res.Headers) + len(r.res.BodyPrefix))
+	}
+	return t, nil
+}
+
+func (m *memExchanges) list() []memExchange {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []memExchange
+	for id := int64(1); id <= m.next; id++ {
+		out = append(out, *m.rows[id])
+	}
+	return out
+}
+
+var testStores sync.Map // *manifestFetcher -> *memExchanges
+
+func storeOf(f *manifestFetcher) *memExchanges {
+	s, _ := testStores.LoadOrStore(f, newMemExchanges())
+	return s.(*memExchanges)
+}
+
+func testTool(f *manifestFetcher) actool.CoreTool { return f.tool(storeOf(f), 1) }
+
+// allowLoopbackTuples lets this test's fixtures on 127.0.0.1 be tuples.
+func allowLoopbackTuples(t *testing.T) {
+	t.Helper()
+	restore := tupleAddressAllowed
+	tupleAddressAllowed = func(a netip.Addr) bool { return a.IsLoopback() || publicTupleAddress(a) }
+	t.Cleanup(func() { tupleAddressAllowed = restore })
+}
+
 func fetchCall(t *testing.T, f *manifestFetcher, rawURL string) (string, bool) {
 	t.Helper()
 	in, _ := json.Marshal(map[string]any{"url": rawURL})
-	res, err := f.tool().Call(context.Background(), in, &actool.ToolContext{})
+	res, err := testTool(f).Call(context.Background(), in, &actool.ToolContext{})
 	if err != nil {
 		return err.Error(), true
 	}
@@ -283,6 +387,7 @@ func noLookups(t *testing.T) (lookups *atomic.Int64, proxy *fixture) {
 }
 
 func TestFetchManifestInvalidOffersNoTool(t *testing.T) {
+	allowLoopbackTuples(t)
 	target := newFixture(t, nil)
 	valid := testManifest{tuples: []testTuple{{"http", "app.example.test", "127.0.0.1", target.port()}}}
 	dir := t.TempDir()
@@ -307,6 +412,14 @@ func TestFetchManifestInvalidOffersNoTool(t *testing.T) {
 		{"tuple is the model endpoint", writeManifest(t, testManifest{tuples: valid.tuples, model: fmt.Sprintf("http://app.example.test:%d", target.port())}.json())},
 		{"tuple is the model endpoint with a trailing dot", writeManifest(t, testManifest{tuples: valid.tuples, model: "http://app.example.test.:11434"}.json())},
 		{"model endpoint at a tuple address", writeManifest(t, testManifest{tuples: valid.tuples, model: fmt.Sprintf("http://127.0.0.1:%d", target.port())}.json())},
+		{"model host is a short IPv4 form", writeManifest(t, testManifest{tuples: valid.tuples, model: fmt.Sprintf("http://127.1:%d", target.port())}.json())},
+		{"model host is not a host name", writeManifest(t, testManifest{tuples: valid.tuples, model: "http://pad_dock.lan.test:11434"}.json())},
+		{"model port with a leading zero", writeManifest(t, testManifest{tuples: valid.tuples, model: "http://paddock.lan.test:011434"}.json())},
+		{"model endpoint with credentials", writeManifest(t, testManifest{tuples: valid.tuples, model: "http://u:p@paddock.lan.test:11434"}.json())},
+		{"no run id", writeManifest(t, testManifest{tuples: valid.tuples, runID: "-"}.json())},
+		{"run id with a space", writeManifest(t, testManifest{tuples: valid.tuples, runID: "r 1"}.json())},
+		{"capture zero", writeManifest(t, testManifest{tuples: valid.tuples, capture: -1}.json())},
+		{"capture over 64 MiB", writeManifest(t, testManifest{tuples: valid.tuples, capture: 64<<20 + 1}.json())},
 		{"requests over 1000", writeManifest(t, testManifest{tuples: valid.tuples, requests: 1001}.json())},
 		{"bytes over 200 MiB", writeManifest(t, testManifest{tuples: valid.tuples, bytes: 200<<20 + 1}.json())},
 		{"each over 2 MiB", writeManifest(t, testManifest{tuples: valid.tuples, each: 2<<20 + 1}.json())},
@@ -329,7 +442,7 @@ func TestFetchManifestInvalidOffersNoTool(t *testing.T) {
 			if f != nil {
 				t.Fatal("the environment's manifest loaded")
 			}
-			if res, err := f.call(context.Background(), target.url("/direct")); err != nil || !res.IsError {
+			if res, err := f.call(context.Background(), newMemExchanges(), 1, target.url("/direct")); err != nil || !res.IsError {
 				t.Fatalf("direct call on no manifest: %+v err %v, want refused", res, err)
 			}
 			restore := manifestFetch
@@ -360,6 +473,7 @@ func (f *fixture) url(path string) string {
 }
 
 func TestFetchManifestLoadsAndSetsScopeTargets(t *testing.T) {
+	allowLoopbackTuples(t)
 	target := newFixture(t, nil)
 	m := testManifest{tuples: []testTuple{
 		{"http", "app.example.test", "127.0.0.1", target.port()},
@@ -383,6 +497,7 @@ func TestFetchManifestLoadsAndSetsScopeTargets(t *testing.T) {
 	var fetch actool.CoreTool
 	for _, role := range assessmentRoles {
 		spec := role.spec(roleImpl(t, &atomic.Int64{}), t.TempDir())
+		spec.exchanges, spec.taskID = newMemExchanges(), 1
 		var names []string
 		for _, tl := range assessmentToolList(spec, nil) {
 			names = append(names, tl.Name())
@@ -400,6 +515,17 @@ func TestFetchManifestLoadsAndSetsScopeTargets(t *testing.T) {
 	}
 	if fetch == nil {
 		t.Fatal("the worker has no WebFetch")
+	}
+	// A worker session with nowhere to store its exchanges gets no WebFetch.
+	for _, spec := range []agentSession{
+		{role: roleWorker, impl: roleImpl(t, &atomic.Int64{}), workBase: t.TempDir()},
+		{role: roleWorker, impl: roleImpl(t, &atomic.Int64{}), workBase: t.TempDir(), exchanges: newMemExchanges()},
+	} {
+		for _, tl := range assessmentToolList(spec, nil) {
+			if tl.Name() == "WebFetch" {
+				t.Fatalf("WebFetch offered with exchanges %v task %d", spec.exchanges, spec.taskID)
+			}
+		}
 	}
 	in, _ := json.Marshal(map[string]any{"url": target.url("/ok")})
 	res, err := fetch.Call(context.Background(), in, &actool.ToolContext{})
@@ -680,12 +806,12 @@ func TestFetchRefusesCallPastTotalBytes(t *testing.T) {
 	target := newFixture(t, nil)
 	f := mustFetcher(t, testManifest{tuples: []testTuple{{"http", "app.example.test", "127.0.0.1", target.port()}}})
 	f.mu.Lock()
-	f.bytes = maxFetchTotalBytes - maxFetchBytesEach
+	f.bytes = maxFetchTotalBytes - maxFetchBytesEach - maxFetchHeaderBytes
 	f.mu.Unlock()
 	if out, isErr := fetchCall(t, f, target.url("/fits")); isErr {
 		t.Fatalf("a call that fits the total refused: %s", out)
 	}
-	if _, used := f.counts(); used <= maxFetchTotalBytes-maxFetchBytesEach {
+	if _, used := f.counts(); used <= maxFetchTotalBytes-maxFetchBytesEach-maxFetchHeaderBytes {
 		t.Fatalf("response bytes %d not counted", used)
 	}
 	if out, isErr := fetchCall(t, f, target.url("/over")); !isErr {
@@ -710,8 +836,8 @@ func TestFetchTruncatesBodyAtTwoMiB(t *testing.T) {
 	if !strings.Contains(out, "truncated") {
 		t.Fatal("no truncation note")
 	}
-	if _, used := f.counts(); used != maxFetchBytesEach {
-		t.Fatalf("counted %d response bytes, want %d", used, maxFetchBytesEach)
+	if _, used := f.counts(); used <= maxFetchBytesEach || used > maxFetchBytesEach+1024 {
+		t.Fatalf("counted %d response bytes, want the %d body bytes plus the headers", used, maxFetchBytesEach)
 	}
 }
 
@@ -783,7 +909,7 @@ func TestFetchStopsAStalledBody(t *testing.T) {
 	go func() {
 		defer close(ended)
 		in, _ := json.Marshal(map[string]any{"url": fmt.Sprintf("http://app.example.test:%d/", port)})
-		f.tool().Call(context.Background(), in, &actool.ToolContext{})
+		testTool(f).Call(context.Background(), in, &actool.ToolContext{})
 	}()
 	select {
 	case <-ended:
@@ -948,6 +1074,10 @@ type workerFetchRun struct {
 // workerSessionWithFetch runs a worker session whose model calls WebFetch once
 // per URL, through the session constructor every worker uses.
 func workerSessionWithFetch(t *testing.T, ctx context.Context, urls []string) workerFetchRun {
+	return workerSessionWithFetchOn(t, ctx, urls, newMemExchanges(), 1, nil)
+}
+
+func workerSessionWithFetchOn(t *testing.T, ctx context.Context, urls []string, store exchangeStore, taskID int64, hooks harness.HookRunner) workerFetchRun {
 	t.Helper()
 	base, runDir := newRunDir(t)
 	var calls atomic.Int64
@@ -958,7 +1088,9 @@ func workerSessionWithFetch(t *testing.T, ctx context.Context, urls []string) wo
 		uses = append(uses, llm.ContentBlock{Type: llm.BlockToolUse, ID: fmt.Sprintf("f%d", i), Name: "WebFetch", Input: in})
 	}
 	model := &scriptedModel{uses: uses}
-	if err := sessionRun(ctx, agentSession{role: roleWorker, impl: impl, workBase: base}, stockLikeOptions(model, impl, runDir)); err != nil {
+	opts := stockLikeOptions(model, impl, runDir)
+	opts.Hooks = hooks
+	if err := sessionRun(ctx, agentSession{role: roleWorker, impl: impl, workBase: base, exchanges: store, taskID: taskID}, opts); err != nil {
 		t.Fatal(err)
 	}
 	if n := calls.Load(); n != 0 {
@@ -1019,7 +1151,7 @@ func TestWorkerFetchRefusesOffManifestWithGateOffAndOn(t *testing.T) {
 func TestFetchToolKeepsNameAndParameters(t *testing.T) {
 	target := newFixture(t, nil)
 	f := mustFetcher(t, testManifest{tuples: []testTuple{{"http", "app.example.test", "127.0.0.1", target.port()}}})
-	tl := f.tool()
+	tl := testTool(f)
 	if tl.Name() != "WebFetch" {
 		t.Fatalf("name %q", tl.Name())
 	}
