@@ -61,4 +61,6 @@
   "TestWorkerFetchGateTablesStayEmpty"
   "TestFetchExchangeStoreRoundTrip"
   "TestFetchExchangesMigrationApplies"
+  "TestFetchEvidenceOutlivesTaskAndArchive"
+  "TestFetchHeaderCountHoldsToTheLimit"
 ]

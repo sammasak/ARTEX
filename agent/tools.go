@@ -1457,6 +1457,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			if input.FetchExchangeIDs, input.AssetIDs, err = findingExchangeIDs(in); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			input.FetchRunID = manifestFetch.runID
 		}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {

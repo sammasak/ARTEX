@@ -3,11 +3,12 @@
 -- answer is read; status stays NULL until then and is 0 when no answer came.
 -- Response headers and the body prefix are the target's bytes, stored as
 -- bytes and capped in size. run_id is the manifest's run: the run's totals are
--- read back from these rows after a restart.
+-- read back from these rows after a restart, so no foreign key may delete a
+-- row: task_id is history, like llm_usage, and outlives its task.
 CREATE TABLE IF NOT EXISTS fetch_exchanges (
     id               BIGSERIAL PRIMARY KEY,
     run_id           TEXT NOT NULL,
-    task_id          BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    task_id          BIGINT NOT NULL,
     at               TIMESTAMPTZ NOT NULL,
     listener         TEXT NOT NULL,
     scheme           TEXT NOT NULL,
@@ -30,7 +31,9 @@ CREATE INDEX IF NOT EXISTS fetch_exchanges_task_idx ON fetch_exchanges (task_id,
 CREATE INDEX IF NOT EXISTS fetch_exchanges_run_idx ON fetch_exchanges (run_id);
 
 -- The exchanges a finding rests on. A finding's service, host and port are
--- those of its exchanges.
+-- those of its exchanges. A task with exchanges is not archived (an archive
+-- deletes and renumbers its findings), so a binding lives as long as its
+-- finding.
 CREATE TABLE IF NOT EXISTS finding_fetch_exchanges (
     finding_id  BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
     exchange_id BIGINT NOT NULL REFERENCES fetch_exchanges(id) ON DELETE CASCADE,

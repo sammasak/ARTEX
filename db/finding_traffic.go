@@ -379,7 +379,8 @@ type RecordFindingInput struct {
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	Counterevidence, ConfidenceRationale                 string // optional; "" = not given
 	AssetIDs                                             []int64
-	FetchExchangeIDs                                     []int64 // homelab patch 4b: non-nil binds these exchanges of TaskID
+	FetchExchangeIDs                                     []int64 // homelab patch 4b: non-nil binds these exchanges of TaskID in FetchRunID
+	FetchRunID                                           string
 }
 
 type RecordedFinding struct {
@@ -461,7 +462,7 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, o
 	}
 	var err error
 	if in.FetchExchangeIDs != nil {
-		if out.Fetch, err = bindFindingFetchExchangesTx(tx, in.TaskID, out.FindingID, in.FetchExchangeIDs); err != nil {
+		if out.Fetch, err = bindFindingFetchExchangesTx(tx, in.TaskID, out.FindingID, in.FetchRunID, in.FetchExchangeIDs); err != nil {
 			return nil, err
 		}
 	}

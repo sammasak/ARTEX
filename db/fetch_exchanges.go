@@ -42,6 +42,21 @@ type FetchTotals struct {
 	Open          int
 }
 
+// ErrTaskArchiveFetchEvidence refuses to archive a task whose fetch exchanges
+// findings may rest on: an archive deletes and renumbers the task's findings.
+var ErrTaskArchiveFetchEvidence = errors.New("this task holds fetch evidence and is not archived")
+
+func refuseArchiveWithFetchEvidenceTx(tx *sql.Tx, taskID int64) error {
+	var has bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM fetch_exchanges WHERE task_id=$1)`, taskID).Scan(&has); err != nil {
+		return err
+	}
+	if has {
+		return ErrTaskArchiveFetchEvidence
+	}
+	return nil
+}
+
 // FetchTarget is the service, host and port a finding's exchanges reached.
 type FetchTarget struct {
 	Service string `json:"service"`
@@ -83,17 +98,17 @@ func nonNil(b []byte) []byte {
 }
 
 // bindFindingFetchExchangesTx binds a finding to exchanges of its own task.
-// Every id must be an answered exchange of taskID, and all must share one
+// Every id must be an answered exchange of taskID in runID, and all must share one
 // target; otherwise nothing is bound and the finding's transaction fails.
-func bindFindingFetchExchangesTx(tx *sql.Tx, taskID, findingID int64, ids []int64) (*FetchTarget, error) {
+func bindFindingFetchExchangesTx(tx *sql.Tx, taskID, findingID int64, runID string, ids []int64) (*FetchTarget, error) {
 	ids = slices.Clone(ids)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
-	if len(ids) == 0 || taskID <= 0 {
+	if len(ids) == 0 || taskID <= 0 || runID == "" {
 		return nil, errors.New("a finding must name at least one exchange of this task")
 	}
 	rows, err := tx.Query(`SELECT id,listener,scheme,host,port FROM fetch_exchanges
-WHERE task_id=$1 AND id = ANY($2) AND status > 0 ORDER BY id FOR SHARE`, taskID, ids)
+WHERE task_id=$1 AND run_id=$3 AND id = ANY($2) AND status > 0 ORDER BY id FOR SHARE`, taskID, ids, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +134,7 @@ WHERE task_id=$1 AND id = ANY($2) AND status > 0 ORDER BY id FOR SHARE`, taskID,
 		return nil, err
 	}
 	if found != len(ids) {
-		return nil, errors.New("exchange_ids must be answered exchanges of this task; an unknown id or another task's exchange is refused")
+		return nil, errors.New("exchange_ids must be answered exchanges of this task in this run; an unknown id, another task's or another run's exchange is refused")
 	}
 	for _, id := range ids {
 		if _, err := tx.Exec(`INSERT INTO finding_fetch_exchanges(finding_id,exchange_id) VALUES($1,$2)`, findingID, id); err != nil {

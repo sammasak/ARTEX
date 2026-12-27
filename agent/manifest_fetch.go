@@ -362,7 +362,9 @@ func parseFetchURL(raw string, base *url.URL) (*url.URL, string) {
 	return u, ""
 }
 
-// headerBytes is the size of a response's status line and headers as sent.
+// headerBytes is the size of a response's status line and headers, rebuilt
+// from the parsed headers and held to the header limit Go enforces on the
+// wire (a rebuilt line can be longer than the one sent).
 func headerBytes(resp *http.Response) int64 {
 	n := int64(len(resp.Proto) + 1 + len(resp.Status) + 2 + 2)
 	for k, vs := range resp.Header {
@@ -370,7 +372,7 @@ func headerBytes(resp *http.Response) int64 {
 			n += int64(len(k) + 2 + len(v) + 2)
 		}
 	}
-	return n
+	return min(n, maxFetchHeaderBytes)
 }
 
 // storedHeaders is the response's headers as bytes, sorted by name, cut at the
@@ -585,7 +587,10 @@ func (f *manifestFetcher) call(ctx context.Context, store exchangeStore, taskID 
 		homelabmetrics.CountFetch("admitted")
 		resp, err := f.roundTrip(cctx, t, target)
 		if err != nil {
-			_ = store.FinishFetchExchange(context.WithoutCancel(ctx), id, db.FetchExchangeResult{Err: truncateText(err.Error(), 512)})
+			// What a failed exchange received is unknown: it is charged the
+			// header reservation, the most Go reads before it gives up.
+			f.counted(maxFetchHeaderBytes, 0)
+			_ = store.FinishFetchExchange(context.WithoutCancel(ctx), id, db.FetchExchangeResult{Err: truncateText(err.Error(), 512), HeaderBytes: maxFetchHeaderBytes})
 			return actool.Errorf("Error fetching " + target.String() + ": " + err.Error() + "\n" + exchangeList(ids)), nil
 		}
 		f.answered(t, resp.StatusCode)

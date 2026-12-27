@@ -262,6 +262,9 @@ WHERE t.id=$1 AND t.deleted_at IS NULL FOR UPDATE OF t`, taskID).Scan(
 	if !paused && !IsTerminal(status) {
 		return nil, ErrTaskArchiveIneligible
 	}
+	if err := refuseArchiveWithFetchEvidenceTx(tx, taskID); err != nil {
+		return nil, err
+	}
 	var dependent int64
 	err = tx.QueryRow(`SELECT child.id FROM task_relations relation
 JOIN tasks child ON child.id=relation.task_id AND child.deleted_at IS NULL

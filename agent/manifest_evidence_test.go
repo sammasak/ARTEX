@@ -1,11 +1,14 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -274,7 +277,12 @@ func newExchangeFixture(t *testing.T) *exchangeFixture {
 
 func (fx *exchangeFixture) exchange(t *testing.T, s *db.ExplorationStore, taskID int64, host string, status int) int64 {
 	t.Helper()
-	id, err := s.BeginFetchExchange(context.Background(), db.FetchExchange{RunID: "r1", TaskID: taskID, At: time.Now(),
+	return fx.exchangeIn(t, s, "r1", taskID, host, status)
+}
+
+func (fx *exchangeFixture) exchangeIn(t *testing.T, s *db.ExplorationStore, runID string, taskID int64, host string, status int) int64 {
+	t.Helper()
+	id, err := s.BeginFetchExchange(context.Background(), db.FetchExchange{RunID: runID, TaskID: taskID, At: time.Now(),
 		Listener: "svc-" + host, Scheme: "https", Host: host, Address: "10.0.0.5", Port: 8443, URL: "https://" + host + ":8443/"})
 	if err != nil {
 		t.Fatal(err)
@@ -324,6 +332,7 @@ func TestReportFindingRequiresTaskExchanges(t *testing.T) {
 	otherService := fx.exchange(t, fx.storeA, fx.taskA.ID, "api.example.test", 200)
 	unanswered := fx.exchange(t, fx.storeA, fx.taskA.ID, "app.example.test", 0)
 	otherTask := fx.exchange(t, fx.storeB, fx.taskB.ID, "app.example.test", 200)
+	otherRun := fx.exchangeIn(t, fx.storeA, "an-earlier-run", fx.taskA.ID, "app.example.test", 200)
 	ts := NewToolSet(nil, "")
 	ts.ts, ts.taskID, ts.worker = fx.storeA, fx.taskA.ID, "fixture"
 	ts.SetFindingRecorder(evidence.New(fx.d, nil, t.TempDir()))
@@ -351,6 +360,8 @@ func TestReportFindingRequiresTaskExchanges(t *testing.T) {
 		fmt.Sprintf(`,"exchange_ids":[%d]`, otherTask),
 		fmt.Sprintf(`,"exchange_ids":[%d,%d]`, good, otherTask),
 		fmt.Sprintf(`,"exchange_ids":[%d]`, unanswered),
+		fmt.Sprintf(`,"exchange_ids":[%d]`, otherRun),
+		fmt.Sprintf(`,"exchange_ids":[%d,%d]`, good, otherRun),
 		fmt.Sprintf(`,"exchange_ids":[%d,%d]`, good, otherService),
 	} {
 		if out, isErr := call(extra); !isErr {
@@ -536,5 +547,92 @@ func TestFetchExchangeStoreRoundTrip(t *testing.T) {
 	if _, err := fx.d.Exec(`INSERT INTO fetch_exchanges(run_id,task_id,at,listener,scheme,host,address,port,url,body_prefix) VALUES('r1',$1,now(),'l','http','h','10.0.0.5',80,'u',$2)`,
 		fx.taskA.ID, make([]byte, captureBodyPrefix+1)); err == nil {
 		t.Fatal("a body prefix over 64 KiB was stored")
+	}
+}
+
+// TestFetchEvidenceOutlivesTaskAndArchive: deleting a task keeps its run's
+// exchanges, so the totals read after a restart still count them, and a task
+// with fetch exchanges is not archived (an archive deletes and renumbers its
+// findings, which would drop their bindings).
+func TestFetchEvidenceOutlivesTaskAndArchive(t *testing.T) {
+	fx := newExchangeFixture(t)
+	run := fmt.Sprintf("outlive-%d", fx.taskA.ID)
+	for i := 0; i < 3; i++ {
+		fx.exchangeIn(t, fx.storeA, run, fx.taskA.ID, "app.example.test", 200)
+	}
+	before, err := fx.storeA.FetchRunTotals(t.Context(), run)
+	if err != nil || before.Requests != 3 {
+		t.Fatalf("totals %+v err %v", before, err)
+	}
+	if _, err := fx.d.Exec(`UPDATE tasks SET status='done' WHERE id=$1`, fx.taskB.ID); err != nil {
+		t.Fatal(err)
+	}
+	fx.exchange(t, fx.storeB, fx.taskB.ID, "app.example.test", 200)
+	if _, err := fx.d.QueueTaskArchive(fx.taskB.ID); err != db.ErrTaskArchiveFetchEvidence {
+		t.Fatalf("archiving a task with fetch evidence: %v", err)
+	}
+	if err := fx.d.DeleteTask(fx.taskA.ID); err != nil {
+		t.Fatal(err)
+	}
+	after, err := fx.d.Exploration(0).FetchRunTotals(t.Context(), run)
+	if err != nil || after != before {
+		t.Fatalf("totals after deleting the task %+v, before %+v (err %v)", after, before, err)
+	}
+}
+
+// rawFixture answers every connection with reply, once read.
+func rawFixture(t *testing.T, reply string) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					l, err := r.ReadString('\n')
+					if err != nil || l == "\r\n" {
+						break
+					}
+				}
+				io.WriteString(c, reply)
+			}()
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// TestFetchHeaderCountHoldsToTheLimit: headers whose rebuilt size is larger
+// than their wire size are counted at most at the header limit, so the total
+// is never passed; a request that fails is charged the header reservation.
+func TestFetchHeaderCountHoldsToTheLimit(t *testing.T) {
+	short := "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n" + strings.Repeat("a:\r\n", 15000) + "\r\nx"
+	port := rawFixture(t, short)
+	f := mustFetcher(t, testManifest{tuples: []testTuple{{"http", "app.example.test", "127.0.0.1", port}}})
+	if out, isErr := fetchCall(t, f, fmt.Sprintf("http://app.example.test:%d/", port)); isErr {
+		t.Fatalf("fetch: %.200s", out)
+	}
+	if _, used := f.counts(); used > maxFetchHeaderBytes+1 {
+		t.Fatalf("counted %d bytes for one answer, over the header limit and its 1-byte body", used)
+	}
+	bad := rawFixture(t, "NOT HTTP\r\n\r\n")
+	g := mustFetcher(t, testManifest{tuples: []testTuple{{"http", "app.example.test", "127.0.0.1", bad}}})
+	if out, isErr := fetchCall(t, g, fmt.Sprintf("http://app.example.test:%d/", bad)); !isErr {
+		t.Fatalf("a malformed answer succeeded: %q", out)
+	}
+	if _, used := g.counts(); used != maxFetchHeaderBytes {
+		t.Fatalf("a failed request charged %d, want the header reservation %d", used, maxFetchHeaderBytes)
+	}
+	totals, _ := storeOf(g).FetchRunTotals(context.Background(), "r1")
+	if totals.ResponseBytes != maxFetchHeaderBytes || totals.Open != 0 {
+		t.Fatalf("stored totals %+v do not carry the charge", totals)
 	}
 }
